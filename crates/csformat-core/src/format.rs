@@ -2886,7 +2886,14 @@ impl<'a> Emitter<'a> {
             if self.tokens[j].gap.newlines == 0 || self.layout.enclosing_open[j] != open {
                 continue;
             }
-            let boundary = (j == close && has_separator)
+            let boundary = (j == close
+                && (has_separator
+                    || (self.tokens[open].ast.paren == ParenKind::ArgumentList
+                        && self.next_code(open).is_some_and(|first| first < close)
+                        && !(open + 1..close).any(|k| {
+                            self.layout.enclosing_open[k] == open
+                                && self.tokens[k].text(self.src) == "=>"
+                        }))))
                 || j == open + 1
                 || self.prev_code(j).is_some_and(|prev| {
                     prev == open

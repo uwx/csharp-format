@@ -79,6 +79,33 @@ fn closing_parenthesis_on_own_line_chops_multiple_arguments() {
 }
 
 #[test]
+fn wrapped_single_constructor_argument_moves_after_opening_parenthesis() {
+    let mut options = options();
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    let source = "class C
+{
+    object M() =>
+        new($\"{name} has no registered formatter. Mark it [TightPackable], register one with \"
+            + \"TightPackFormatterProvider.Register, or apply [TightPackCustomFormatter].\"
+        );
+}
+";
+    let expected = "class C
+{
+    object M() =>
+        new(
+            $\"{name} has no registered formatter. Mark it [TightPackable], register one with \"
+            + \"TightPackFormatterProvider.Register, or apply [TightPackCustomFormatter].\"
+        );
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
 fn chop_always_chops_even_short_calls() {
     let mut options = options();
     options.wrap.arguments = WrapStyle::ChopAlways;
