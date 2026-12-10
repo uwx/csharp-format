@@ -116,6 +116,20 @@ fn array_rank_spacing_distinguishes_omitted_and_explicit_sizes() {
 }
 
 #[test]
+fn conditional_access_uses_dot_and_array_spacing_settings() {
+    let source = include_str!("../../../fixtures/conditional_access.cs");
+    let expected = include_str!("../../../fixtures/expected/conditional_access.configured.cs");
+    let mut options = options(&[("around_dot", true)]);
+    options.space.before_open_square_bracket = true;
+    options.space.between_square_brackets = true;
+    options.space.between_empty_square_brackets = true;
+    options.space.after_comma = false;
+    assert_eq!(format_source(source, &options).output, expected);
+    let report = csformat_core::verify_source(source, &options);
+    assert!(report.ok, "{}", report.summary());
+}
+
+#[test]
 fn nullable_array_rank_uses_configured_spacing() {
     let source = "class C\n{\n    int? [] spaced;\n    int?[] compact;\n}";
     assert_eq!(format(source, &[]), source.replace("? [", "?["));

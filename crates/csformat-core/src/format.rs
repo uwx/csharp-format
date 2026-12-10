@@ -74,7 +74,7 @@ pub fn format_source(source: &str, options: &FormatOptions) -> FormatResult {
 fn format_once(source: &str, options: &FormatOptions) -> FormatResult {
     let mut lexed = lex(source);
     let syntax = Syntax::parse(source);
-    syntax.split_type_delimiters(source, &mut lexed.tokens);
+    syntax.split_contextual_punctuation(source, &mut lexed.tokens);
     syntax.annotate(source, &mut lexed.tokens);
 
     let lex_errors = lexed.errors.len();
@@ -106,6 +106,114 @@ fn format_once(source: &str, options: &FormatOptions) -> FormatResult {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AccessIndent {
+    /// Token whose emitted column anchors the aligned members of this run.
+    anchor: Option<usize>,
+    nested: bool,
+    /// Width to hang before the anchor when outdenting a member access.
+    outdent: i32,
+}
+
+/// Width from a member access operator to its name, including configured spaces.
+fn member_outdent(text: &str, options: &FormatOptions) -> i32 {
+    if !options.indent.outdent_dots {
+        return 0;
+    }
+    let punctuation = if text == "?" { 2 } else { 1 };
+    punctuation * (1 + i32::from(rsharp_space(options, "around_dot", false)))
+}
+
+/// Indexers that start a line split a fluent chain into runs of member accesses.
+/// `ReSharper` aligns a run of two or more members and indents a subscript attached
+/// to a wrapped receiver one extra continuation step.
+fn access_indents(
+    source: &str,
+    tokens: &[Token],
+    options: &FormatOptions,
+) -> std::collections::HashMap<usize, AccessIndent> {
+    use std::collections::HashMap;
+    let mut chains: HashMap<_, Vec<_>> = tokens
+        .iter()
+        .filter(|t| t.gap.newlines > 0)
+        .filter_map(|t| t.ast.access_receiver.map(|r| (r, Vec::new())))
+        .collect();
+    let mut indents = HashMap::new();
+    if chains.is_empty() {
+        return indents;
+    }
+    for (i, t) in tokens.iter().enumerate() {
+        if let Some(chain) = t.ast.access_receiver.and_then(|r| chains.get_mut(&r)) {
+            chain.push(i);
+        }
+    }
+    for (receiver_start, chain) in chains {
+        let element = |i: usize| match tokens[i].text(source) {
+            "[" => true,
+            "?" => tokens[i + 1..]
+                .iter()
+                .find(|t| !t.is_trivia())
+                .is_some_and(|t| t.text(source) == "["),
+            _ => false,
+        };
+        // Leave ordinary dot-only chains to the existing fluent-call formatter.
+        if chain.iter().all(|&i| tokens[i].text(source) == ".") {
+            continue;
+        }
+        let receiver = tokens.partition_point(|t| t.start < receiver_start);
+        let last_break = chain
+            .iter()
+            .rev()
+            .copied()
+            .find(|&i| tokens[i].gap.newlines > 0);
+        let mut start = 0;
+        while start < chain.len() {
+            let end = start
+                + chain[start..]
+                    .iter()
+                    .take_while(|&&i| !(tokens[i].gap.newlines > 0 && element(i)))
+                    .count();
+            let run = &chain[start..end];
+            let mut members = run.iter().copied().filter(|&i| !element(i));
+            let anchor = match (members.next(), members.next()) {
+                (Some(first), Some(_)) if options.align.multiline_calls_chain => {
+                    Some(if start == 0 { receiver } else { first })
+                }
+                _ => None,
+            };
+            let mut broken_member = false;
+            for &i in run {
+                if tokens[i].gap.newlines > 0 {
+                    broken_member = true;
+                    indents.insert(
+                        i,
+                        AccessIndent {
+                            anchor,
+                            nested: false,
+                            outdent: member_outdent(tokens[i].text(source), options),
+                        },
+                    );
+                }
+            }
+            if let Some(&i) = chain.get(end) {
+                let receiver = tokens[..i].iter().rev().find(|t| !t.is_trivia());
+                let nested = (broken_member || last_break != Some(i))
+                    && receiver.is_some_and(|t| !matches!(t.text(source), "]" | ")"));
+                indents.insert(
+                    i,
+                    AccessIndent {
+                        anchor: if broken_member { anchor } else { None },
+                        outdent: 0,
+                        nested,
+                    },
+                );
+            }
+            start = end + 1;
+        }
+    }
+    indents
+}
+
 /// Precomputed facts about the token stream that the emitter needs.
 struct Layout {
     /// For every brace token, the index of its partner (`usize::MAX` when unbalanced).
@@ -129,6 +237,7 @@ struct Layout {
     wrap_candidate: Vec<bool>,
     /// Binary operators in a chain whose source already spans lines.
     multiline_binary: Vec<bool>,
+    access_indents: std::collections::HashMap<usize, AccessIndent>,
     /// For every `(`/`[`/`{`, the matching closer (and the reverse for closers).
     match_close: Vec<usize>,
     /// Innermost enclosing `(`, `[` or `{` for every token (`usize::MAX` at top level).
@@ -526,8 +635,14 @@ impl Layout {
             let before_ternary =
                 options.wrap.before_ternary_opsigns && token.ast.operator == OperatorKind::Ternary;
             let before_arrow = options.wrap.before_arrow_with_expressions && ct == "=>";
-            let before_member =
-                matches!(ct, "." | "?." | "->") && options.wrap.chained_method_calls;
+            // Treat ?. as one wrap point even when its two parts have a space between them.
+            let conditional_dot = ct == "?"
+                && token.ast.operator == OperatorKind::MemberAccess
+                && tokens.get(i + 1).is_some_and(|t| t.text(source) == ".");
+            let before_member = (conditional_dot
+                || matches!(ct, "." | "?." | "->")
+                    && !(pt == "?" && prev.ast.operator == OperatorKind::MemberAccess))
+                && options.wrap.chained_method_calls;
             let after_dot =
                 options.wrap.after_dot_in_method_calls && matches!(pt, "." | "?." | "->");
             // Whether the break happens before or after the colon depends on the current
@@ -674,6 +789,7 @@ impl Layout {
             generic_close,
             wrap_candidate,
             multiline_binary,
+            access_indents: access_indents(source, tokens, options),
             match_close,
             enclosing_open,
             inside_generics,
@@ -1005,6 +1121,7 @@ struct Emitter<'a> {
     let_breaks: std::collections::HashMap<usize, i32>,
     /// Column where an aligned expression starts, for alignment of its continuation
     /// lines; keyed by the expression's start byte (see `Layout::expr_owner`).
+    access_columns: std::collections::HashMap<usize, Option<(i32, i32)>>,
     expr_align: std::collections::HashMap<usize, i32>,
     /// Indent of the line on which that expression starts.
     expr_indent: std::collections::HashMap<usize, i32>,
@@ -1150,6 +1267,11 @@ impl<'a> Emitter<'a> {
             stmt_indent: std::collections::HashMap::new(),
             queries: std::collections::HashMap::new(),
             let_breaks: std::collections::HashMap::new(),
+            access_columns: layout
+                .access_indents
+                .values()
+                .filter_map(|a| a.anchor.map(|i| (i, None)))
+                .collect(),
             expr_align: std::collections::HashMap::new(),
             expr_indent: std::collections::HashMap::new(),
             pending_align: None,
@@ -1508,6 +1630,15 @@ impl<'a> Emitter<'a> {
                         alignment.max(line.alignment)
                     }
                 });
+                let alignment = self
+                    .layout
+                    .access_indents
+                    .get(&i)
+                    .and_then(|access| {
+                        let (_, padding) = self.access_anchor(access)?;
+                        Some((padding - access.outdent).max(alignment))
+                    })
+                    .unwrap_or(alignment);
                 self.write_indent(indent, alignment);
                 self.preserved_line = false;
                 indent
@@ -1554,6 +1685,14 @@ impl<'a> Emitter<'a> {
                 }
             }
             _ => {}
+        }
+
+        if let Some(anchor) = self.access_columns.get_mut(&i) {
+            let mut column = i32::try_from(self.line_len).unwrap_or(i32::MAX);
+            if token.ast.access_receiver.is_some() {
+                column += member_outdent(text, self.options);
+            }
+            *anchor = Some((column, column - self.cur_line_column + self.query_alignment));
         }
 
         if let Some(owner) = pending_align {
@@ -2267,6 +2406,10 @@ impl<'a> Emitter<'a> {
         (statement != usize::MAX).then_some(statement)
     }
 
+    fn access_anchor(&self, access: &AccessIndent) -> Option<(i32, i32)> {
+        self.access_columns.get(&access.anchor?).copied().flatten()
+    }
+
     /// Column of a continuation line that starts with a binary operator, a member-access
     /// dot or a list comma, when ReSharper aligns or outdents it instead of indenting it.
     fn aligned_continuation(&self, i: usize, base: i32, unit: i32) -> Option<i32> {
@@ -2288,6 +2431,12 @@ impl<'a> Emitter<'a> {
                     .copied()
             })
             .unwrap_or(base);
+        if let Some(access) = self.layout.access_indents.get(&i) {
+            let step = self.wrap_columns();
+            let column = self.access_anchor(access).map_or(stmt + step, |(c, _)| c);
+            let continuation = if access.nested { step } else { 0 };
+            return Some(column + continuation - access.outdent);
+        }
         if token.ast.operator == OperatorKind::Binary {
             let column = if options.multiline_binary_expressions_chain {
                 expr?
@@ -2300,7 +2449,9 @@ impl<'a> Emitter<'a> {
                 column
             });
         }
-        if matches!(text, "." | "?.") {
+        if matches!(text, "." | "?.")
+            || (text == "?" && token.ast.operator == OperatorKind::MemberAccess)
+        {
             let column = if options.multiline_calls_chain {
                 expr?
             } else {
@@ -2724,6 +2875,12 @@ impl<'a> Emitter<'a> {
             || token.kind == TokenKind::Directive
         {
             return None;
+        }
+        if token.ast.multiline_access_start {
+            let open = self.layout.enclosing_open[i];
+            if open != usize::MAX && self.tokens[open].ast.paren == ParenKind::ArgumentList {
+                return None;
+            }
         }
         if self.group_break(i) {
             return None;
@@ -5005,6 +5162,7 @@ fn paren_within_default(options: &FormatOptions, kind: ParenKind) -> bool {
 
 fn within_bracket_space(options: &FormatOptions, kind: BracketKind, default: bool) -> bool {
     let key = match kind {
+        BracketKind::IndexerParameters => return false,
         BracketKind::ElementAccess => "within_array_access_brackets",
         BracketKind::ArrayRank => "within_array_rank_brackets",
         BracketKind::Attribute => "within_attribute_brackets",
@@ -5135,11 +5293,21 @@ fn space_between(
     let pt = prev.text(src);
     let ct = cur.text(src);
 
+    let before_bracket = options.space.before_open_square_bracket;
+    if ct == "?" && cur.ast.operator == OperatorKind::MemberAccess {
+        return rsharp_space(options, "around_dot", false);
+    }
     if prev.is_trivia() || cur.is_trivia() {
         if cur.kind == TokenKind::LineComment && cur.gap.newlines == 0 {
             return rsharp_space(options, "before_trailing_comment", true);
         }
         if prev.kind == TokenKind::BlockComment && cur.gap.newlines == 0 {
+            if ct == "." {
+                return rsharp_space(options, "around_dot", false);
+            }
+            if ct == "[" && cur.ast.bracket == BracketKind::ElementAccess {
+                return rsharp_space(options, "before_array_access_brackets", before_bracket);
+            }
             if cur.ast.operator == OperatorKind::Binary {
                 return binary_gap(options, ct, cur);
             }
@@ -5288,7 +5456,7 @@ fn space_between(
     }
     if pt == "?" && ct == "[" && cur.ast.bracket == BracketKind::ArrayRank {
         return prev.ast.operator != OperatorKind::Nullable
-            || rsharp_space(options, "before_array_rank_brackets", false);
+            || rsharp_space(options, "before_array_rank_brackets", before_bracket);
     }
     if layout.generic_open[i] {
         let key = if tokens[i].ast.angle == AngleKind::TypeParameterOpen {
@@ -5332,7 +5500,7 @@ fn space_between(
             return paren_space(src, tokens, layout, options, i);
         }
         if ct == "[" && cur.ast.bracket == BracketKind::ArrayRank {
-            return rsharp_space(options, "before_array_rank_brackets", false);
+            return rsharp_space(options, "before_array_rank_brackets", before_bracket);
         }
         if ct == ";" {
             return rsharp_space(options, "before_semicolon", false);
@@ -5382,11 +5550,6 @@ fn space_between(
                 BracketKind::None
             };
             return within_bracket_space(options, kind, options.space.between_square_brackets);
-        }
-        // Multidimensional array ranks keep tight commas when empty (`new int[,]`) but
-        // separate dimension sizes (`new int[7, 5]`).
-        if prev.ast.comma == CommaKind::ArrayRank {
-            return !matches!(ct, "," | "]");
         }
         return options.space.after_comma;
     }
@@ -5485,6 +5648,7 @@ fn space_between(
                     );
                 }
                 BracketKind::ArrayRank => "within_array_rank_empty_brackets",
+                BracketKind::IndexerParameters => return false,
                 BracketKind::ElementAccess => "within_array_access_brackets",
                 _ => return options.space.between_empty_square_brackets,
             };
@@ -5524,10 +5688,13 @@ fn space_between(
             return true;
         }
         return match cur.ast.bracket {
+            BracketKind::IndexerParameters => false,
             BracketKind::ElementAccess => {
-                rsharp_space(options, "before_array_access_brackets", false)
+                rsharp_space(options, "before_array_access_brackets", before_bracket)
             }
-            BracketKind::ArrayRank => rsharp_space(options, "before_array_rank_brackets", false),
+            BracketKind::ArrayRank => {
+                rsharp_space(options, "before_array_rank_brackets", before_bracket)
+            }
             BracketKind::Attribute => is_word(prev),
             BracketKind::Other => {
                 // Tree-sitter sometimes parses `T x = [ … ]` as an element binding;

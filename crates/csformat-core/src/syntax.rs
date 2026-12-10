@@ -131,6 +131,10 @@ pub struct AstInfo {
     /// Parentheses of an unqualified `nameof(...)` expression.
     pub nameof_operand: bool,
     pub bracket: BracketKind,
+    /// Start of the receiver for a member or element access. Successive accesses
+    /// on the result share a start, while accesses inside arguments have their own.
+    pub access_receiver: Option<usize>,
+    pub multiline_access_start: bool,
     /// Opening bracket of an array rank with explicit dimension expressions.
     pub sized_array_rank: bool,
     pub angle: AngleKind,
@@ -360,6 +364,7 @@ pub enum BracketKind {
     Attribute,
     ArrayRank,
     ElementAccess,
+    IndexerParameters,
     CollectionExpression,
     ListPattern,
     Other,
@@ -579,21 +584,22 @@ impl Syntax {
             t.start += range.start;
             t.end += range.start;
         }
-        self.split_type_delimiters(source, &mut code.tokens);
+        self.split_contextual_punctuation(source, &mut code.tokens);
         code
     }
 
-    /// Longest-match punctuation can span several C# type delimiters. Only
-    /// separate them when the parser identifies every byte as a type delimiter.
-    pub(crate) fn split_type_delimiters(&self, source: &str, tokens: &mut Vec<Token>) {
+    /// Split longest-match punctuation only where the C# grammar recognizes separate
+    /// delimiters, e.g. nested type arguments or the two parts of conditional access.
+    pub(crate) fn split_contextual_punctuation(&self, source: &str, tokens: &mut Vec<Token>) {
         let mut expanded = Vec::new();
         let mut copied = 0;
         for (i, token) in tokens.iter().enumerate() {
-            if token.kind != TokenKind::Punct || !matches!(token.text(source), ">>" | ">>>" | "?[")
+            if token.kind != TokenKind::Punct
+                || !matches!(token.text(source), ">>" | ">>>" | "?[" | "?.")
             {
                 continue;
             }
-            let is_type_delimiter = |offset| {
+            let is_delimiter = |offset| {
                 let Some(leaf) = self.root().descendant_for_byte_range(offset, offset + 1) else {
                     return false;
                 };
@@ -606,12 +612,13 @@ impl Syntax {
                                 "type_argument_list"
                                     | "type_parameter_list"
                                     | "function_pointer_type"
-                            ) | ("?", "nullable_type")
-                                | ("[", "array_rank_specifier")
+                            ) | ("?", "nullable_type" | "conditional_access_expression")
+                                | ("[", "array_rank_specifier" | "element_binding_expression")
+                                | (".", "member_binding_expression")
                         )
                     })
             };
-            if !(token.start..token.end).all(is_type_delimiter) {
+            if !(token.start..token.end).all(is_delimiter) {
                 continue;
             }
             expanded.extend_from_slice(&tokens[copied..i]);
@@ -713,6 +720,12 @@ impl Syntax {
                 parent_kind = kind;
                 parent_start = node.start_byte();
                 info.operator = operator_kind(token, kind);
+                if matches!(
+                    (leaf_kind, kind),
+                    ("?", "conditional_access_expression") | (".", "member_access_expression")
+                ) {
+                    info.access_receiver = Some(node.start_byte());
+                }
                 if kind == "arrow_expression_clause"
                     && token.text(source) == "=>"
                     && let Some(body) = node.named_child(0)
@@ -745,6 +758,11 @@ impl Syntax {
                 }
             } else if depth == 2 {
                 grandparent_kind = kind;
+                if (leaf_kind, parent_kind, kind)
+                    == ("[", "bracketed_argument_list", "element_access_expression")
+                {
+                    info.access_receiver = Some(node.start_byte());
+                }
                 if matches!(leaf_kind, "(" | ")") {
                     let head = match (parent_kind, kind) {
                         ("positional_pattern_clause", "recursive_pattern")
@@ -790,6 +808,16 @@ impl Syntax {
                 && matches!(leaf_kind, "(" | ")")
             {
                 typed_positional = true;
+            }
+            if token.gap.newlines > 0
+                && node.start_byte() == token.start
+                && matches!(
+                    kind,
+                    "conditional_access_expression" | "element_access_expression"
+                )
+                && node.start_position().row != node.end_position().row
+            {
+                info.multiline_access_start = true;
             }
             if kind == "constant_pattern"
                 && parent_kind == "collection_expression"
@@ -1190,7 +1218,8 @@ fn bracket_kind(parent: &str) -> BracketKind {
     match parent {
         "attribute_list" | "global_attribute" | "attribute" => BracketKind::Attribute,
         "array_rank_specifier" | "array_type" => BracketKind::ArrayRank,
-        "element_access_expression" | "bracketed_argument_list" | "bracketed_parameter_list" => {
+        "bracketed_parameter_list" => BracketKind::IndexerParameters,
+        "element_access_expression" | "bracketed_argument_list" | "element_binding_expression" => {
             BracketKind::ElementAccess
         }
         "collection_expression" => BracketKind::CollectionExpression,

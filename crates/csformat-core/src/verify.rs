@@ -101,11 +101,11 @@ fn interpolated_text_matches(left: &str, right: &str) -> bool {
 }
 
 fn interpolation_code_matches(left: &str, right: &str) -> bool {
-    // A shift or conditional access remains one operator. In type context the
-    // same spelling may represent consecutive generic or nullable-array delimiters.
+    // Compare grammar-level delimiters for generic closers, nullable arrays and
+    // conditional access. A shift must still compare as a single operator.
     if [left, right]
         .iter()
-        .any(|s| s.contains(">>") || s.contains("?["))
+        .any(|s| s.contains(">>") || s.contains("?[") || s.contains("?."))
     {
         let (a, ar) = interpolation_fragment(left);
         let (b, br) = interpolation_fragment(right);
@@ -138,10 +138,14 @@ pub fn verify_source(source: &str, options: &FormatOptions) -> VerifyReport {
     let mut output = lex(&first.output);
     let input_syntax = Syntax::parse(source);
     let output_syntax = Syntax::parse(&first.output);
-    input_syntax.split_type_delimiters(source, &mut input.tokens);
-    output_syntax.split_type_delimiters(&first.output, &mut output.tokens);
-
-    let lossless = tokens_match(source, &input.tokens, &first.output, &output.tokens, true);
+    // Identical lexer tokens also compare equal in malformed files where parser
+    // recovery recognizes a delimiter on only one side of the comparison.
+    let same_recovered_tokens = (input_syntax.has_errors() || output_syntax.has_errors())
+        && tokens_match(source, &input.tokens, &first.output, &output.tokens, true);
+    input_syntax.split_contextual_punctuation(source, &mut input.tokens);
+    output_syntax.split_contextual_punctuation(&first.output, &mut output.tokens);
+    let lossless = same_recovered_tokens
+        || tokens_match(source, &input.tokens, &first.output, &output.tokens, true);
 
     let second = format_source(&first.output, options);
     let idempotent = second.output == first.output;

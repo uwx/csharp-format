@@ -198,6 +198,24 @@ fn call_chains_align_when_asked() {
 }
 
 #[test]
+fn conditional_members_and_indexers_use_separate_alignment() {
+    let source =
+        "class C\n{\n    object Get(dynamic a) => a\n       ?.F\n       ?.F\n       ?[0];\n}";
+    let mut options = options(&["align_multiline_calls_chain = true"]);
+    options.indent_style = csformat_core::config::IndentStyle::Tab;
+    assert_eq!(
+        format_source(source, &options).output,
+        "class C\n{\n\tobject Get(dynamic a) => a\n\t                         ?.F\n\t                         ?.F\n\t\t                         ?[0];\n}"
+    );
+    options.indent.outdent_dots = true;
+    options.indent_style = csformat_core::config::IndentStyle::Space;
+    assert_eq!(
+        format_source(source, &options).output,
+        "class C\n{\n    object Get(dynamic a) => a\n                           ?.F\n                           ?.F\n                                 ?[0];\n}"
+    );
+}
+
+#[test]
 fn broken_for_headers_align_under_the_first_token() {
     let source = "class C
 {
