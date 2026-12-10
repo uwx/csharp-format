@@ -146,6 +146,8 @@ pub struct AstInfo {
     pub unambiguous_cast_type: bool,
     /// Byte range of the enclosing chain of identical binary operators.
     pub binary_chain: Option<(usize, usize)>,
+    /// End byte of the right operand on an `and` or `or` pattern keyword.
+    pub pattern_operand_end: usize,
     /// The token is the first token of a member/local-function declaration.
     pub member_start: bool,
     /// The token is the declared name of a type declaration (`class Foo`, `delegate void F`).
@@ -199,6 +201,8 @@ pub struct AstInfo {
     pub query_token: QueryToken,
     /// End byte of the invocation directly following an expression-body arrow.
     pub arrow_invocation_end: usize,
+    /// End of an is-pattern expression directly following an expression-body arrow.
+    pub arrow_pattern_end: usize,
     /// Start byte of the innermost statement that contains the token.
     pub stmt_owner_start: usize,
     /// End byte of the statement that starts at this token.
@@ -712,13 +716,23 @@ impl Syntax {
             if depth == 1 {
                 parent_kind = kind;
                 parent_start = node.start_byte();
+                info.colon = colon_kind(kind);
+                if matches!(
+                    (leaf_kind, kind),
+                    ("and", "and_pattern") | ("or", "or_pattern")
+                ) {
+                    info.pattern_operand_end = node.end_byte();
+                }
                 info.operator = operator_kind(token, kind);
                 if kind == "arrow_expression_clause"
                     && token.text(source) == "=>"
                     && let Some(body) = node.named_child(0)
-                    && body.kind() == "invocation_expression"
                 {
-                    info.arrow_invocation_end = body.end_byte();
+                    match body.kind() {
+                        "invocation_expression" => info.arrow_invocation_end = body.end_byte(),
+                        "is_pattern_expression" => info.arrow_pattern_end = body.end_byte(),
+                        _ => {}
+                    }
                 }
                 if kind == "array_rank_specifier" && node.start_byte() == token.start {
                     info.sized_array_rank = node
@@ -781,6 +795,22 @@ impl Syntax {
                 // A nested list, parenthesized or relational subpattern can parse as
                 // indexing, invoking or comparing a bare range at the start of the element.
                 info.operator = OperatorKind::SlicePattern;
+            }
+            // Constant positional subpatterns can look like tuple elements or call arguments.
+            if leaf_kind == ":" && parent_kind == "argument" {
+                let positional = match (depth, grandparent_kind, kind) {
+                    (3, "tuple_expression", "constant_pattern")
+                    | (4, "argument_list", "constant_pattern") => true,
+                    (3, "argument_list", "invocation_expression") => {
+                        node.child_by_field_name("function").is_some_and(|head| {
+                            matches!(head.kind(), "is_pattern_expression" | "is_expression")
+                        })
+                    }
+                    _ => false,
+                };
+                if positional {
+                    info.colon = ColonKind::Pattern;
+                }
             }
             // A type followed only by constant subpatterns can parse as an invocation.
             if depth == 3
@@ -1006,7 +1036,6 @@ impl Syntax {
         };
         info.member_attribute =
             info.bracket == BracketKind::Attribute && is_member_declaration(grandparent_kind);
-        info.colon = colon_kind(parent_kind);
         info.comma = comma_kind(parent_kind);
         info.semicolon = semicolon_kind(parent_kind);
         info.angle = angle_kind(parent_kind, token.start == parent_start);
@@ -1210,7 +1239,7 @@ fn colon_kind(parent: &str) -> ColonKind {
         "labeled_statement" => ColonKind::Label,
         "subpattern" => ColonKind::Pattern,
         "constructor_initializer" => ColonKind::ConstructorInitializer,
-        "global_attribute" => ColonKind::AttributeTarget,
+        "global_attribute" | "attribute_target_specifier" => ColonKind::AttributeTarget,
         "" => ColonKind::None,
         _ => ColonKind::Other,
     }

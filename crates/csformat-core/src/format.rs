@@ -94,7 +94,7 @@ fn format_once(source: &str, options: &FormatOptions) -> FormatResult {
     }
 
     let layout = Layout::new(source, &lexed.tokens, options);
-    let mut emitter = Emitter::new(source, &lexed.tokens, options, &layout, &syntax);
+    let mut emitter = Emitter::new(source, &lexed.tokens, options, layout, &syntax);
     emitter.run();
 
     let output = finish_output(emitter.out, emitter.eol, lexed.has_bom, options);
@@ -481,6 +481,10 @@ impl Layout {
             let pt = prev.text(source);
             let ct = token.text(source);
             if pt.contains('\n') || ct.contains('\n') {
+                continue;
+            }
+            if token.ast.pattern_operand_end != 0 {
+                wrap_candidate[i] = true;
                 continue;
             }
             // Only break where a structural newline is not already implied and where
@@ -986,7 +990,7 @@ struct Emitter<'a> {
     interpolation: Option<InterpolationLine>,
     tokens: &'a [Token],
     options: &'a FormatOptions,
-    layout: &'a Layout,
+    layout: Layout,
     out: String,
     eol: &'static str,
     stack: Vec<Frame>,
@@ -1130,7 +1134,7 @@ impl<'a> Emitter<'a> {
         src: &'a str,
         tokens: &'a [Token],
         options: &'a FormatOptions,
-        layout: &'a Layout,
+        layout: Layout,
         syntax: &'a Syntax,
     ) -> Self {
         Self {
@@ -1139,7 +1143,6 @@ impl<'a> Emitter<'a> {
             interpolation: None,
             tokens,
             options,
-            layout,
             eol: output_eol(src, options),
             out: String::with_capacity(src.len() + src.len() / 8),
             stack: Vec::new(),
@@ -1171,6 +1174,7 @@ impl<'a> Emitter<'a> {
             base_colon_break: vec![false; tokens.len()],
             decl_chop: vec![None; tokens.len()],
             align_pad: vec![0; tokens.len()],
+            layout,
         }
     }
 
@@ -1398,6 +1402,9 @@ impl<'a> Emitter<'a> {
     fn emit_token(&mut self, i: usize) {
         let token = &self.tokens[i];
         let text = token.text(self.src);
+        if text == "{" && token.ast.brace == BraceKind::Pattern && self.layout.brace_inline[i] {
+            self.expand_long_property_pattern(i);
+        }
         let is_close = text == "}";
         let inline_close = is_close && self.layout.inline_close(i);
         let popped = if is_close && !inline_close {
@@ -1747,7 +1754,7 @@ impl<'a> Emitter<'a> {
         };
         let start_column = visual_width(line, tab) as i32;
         let layout = Layout::new(source, &code.tokens, self.options);
-        let mut inner = Emitter::new(source, &code.tokens, self.options, &layout, syntax);
+        let mut inner = Emitter::new(source, &code.tokens, self.options, layout, syntax);
         inner.out = std::mem::take(out);
         let closing_indent = indent;
         let column = if first.gap.newlines > 0 {
@@ -2006,6 +2013,12 @@ impl<'a> Emitter<'a> {
             .map(|frame| frame.case_indent.unwrap_or(frame.content_indent))
             .unwrap_or_else(|| self.interpolation.map_or(0, |line| line.indent));
 
+        if newlines > 0 && i > 0 && self.tokens[i - 1].text(self.src) == "," {
+            let open = self.layout.enclosing_open[i];
+            if open != usize::MAX && self.tokens[open].ast.brace == BraceKind::Pattern {
+                return base;
+            }
+        }
         if self.is_case_label(i) {
             return self
                 .stack
@@ -2104,6 +2117,9 @@ impl<'a> Emitter<'a> {
             return base;
         }
         if newlines > 0 && token.text(self.src) == "{" {
+            if token.ast.brace == BraceKind::Pattern && wrapped {
+                return base + self.wrap_columns();
+            }
             // A block written directly under a `case` label aligns with the label, not with
             // the case contents (ReSharper's switch formatting).
             if let Some(frame) = self.stack.last() {
@@ -2320,6 +2336,17 @@ impl<'a> Emitter<'a> {
                 None => stmt + self.wrap_columns(),
             };
             return Some(column - 2);
+        }
+        if token.ast.pattern_operand_end != 0 {
+            let open = self.layout.enclosing_open[i];
+            if self
+                .tokens
+                .get(open)
+                .is_some_and(|token| token.ast.brace == BraceKind::Pattern)
+            {
+                return Some(base);
+            }
+            return Some(stmt + self.wrap_columns());
         }
         None
     }
@@ -2867,8 +2894,11 @@ impl<'a> Emitter<'a> {
         let Some(limit) = self.wrap_limit() else {
             return false;
         };
+        if let Some(wrap) = self.pattern_break(i, limit) {
+            return wrap;
+        }
         if i > 0 && self.tokens[i - 1].text(self.src) == "=>" {
-            return self.wrap_arrow_invocation(i, limit);
+            return self.wrap_arrow_body(i, limit);
         }
         if !self.layout.wrap_candidate[i] || self.layout.inside_inline[i] {
             return false;
@@ -2922,10 +2952,122 @@ impl<'a> Emitter<'a> {
         self.line_len + width > limit
     }
 
-    /// Try the invocation (or its first line through the opening parenthesis) on a
-    /// continuation line before wrapping individual member accesses.
-    fn wrap_arrow_invocation(&self, i: usize, limit: usize) -> bool {
-        let end_byte = self.tokens[i - 1].ast.arrow_invocation_end;
+    fn property_after_combinator(&self, i: usize) -> bool {
+        let Some(operator) = self.tokens.get(i) else {
+            return false;
+        };
+        operator.ast.pattern_operand_end != 0
+            && self
+                .tokens
+                .get(i + 1)
+                .is_some_and(|token| token.text(self.src) == "{")
+            && self
+                .tokens
+                .get(self.layout.match_close[i + 1])
+                .is_some_and(|close| close.end == operator.ast.pattern_operand_end)
+    }
+
+    fn pattern_break(&self, i: usize, limit: usize) -> Option<bool> {
+        if self.tokens[i].ast.pattern_operand_end != 0 {
+            // A property pattern can break at its opening brace as well as before the keyword.
+            if self.property_after_combinator(i) {
+                return Some(self.line_len + 1 + self.tokens[i].text(self.src).len() > limit);
+            }
+            return Some(self.wrap_pattern_operand(i, limit));
+        }
+        if self.tokens[i].text(self.src) == "{"
+            && self.tokens[i].ast.brace == BraceKind::Pattern
+            && self.layout.brace_inline[i]
+        {
+            let close = self.layout.match_close[i];
+            if close != usize::MAX {
+                // Keep a following pattern keyword with the brace when its operand
+                // can wrap independently on the next line.
+                let end = if self.property_after_combinator(close + 1) {
+                    close + 2
+                } else {
+                    self.with_trailing_semicolon(close + 1)
+                };
+                return Some(self.line_len + 1 + self.span_width_first_line(i, end) > limit);
+            }
+        }
+        let open = self.layout.enclosing_open[i];
+        if i > 0
+            && open != usize::MAX
+            && self.tokens[open].ast.brace == BraceKind::Pattern
+            && self.tokens[i - 1].text(self.src) == ","
+            && !self.layout.brace_inline[open]
+        {
+            let close = self.layout.match_close[open];
+            if close != usize::MAX {
+                let end = (i..close)
+                    .find(|&j| {
+                        self.tokens[j].text(self.src) == ","
+                            && self.layout.enclosing_open[j] == open
+                    })
+                    .map_or(close, |j| j + 1);
+                return Some(
+                    self.group_elems[open] == 0
+                        || self.line_len + 1 + self.span_width_first_line(i, end) > limit,
+                );
+            }
+        }
+        None
+    }
+
+    /// A property pattern first tries its own continuation line, then wraps its properties.
+    fn expand_long_property_pattern(&mut self, open: usize) {
+        let Some(limit) = self.wrap_limit() else {
+            return;
+        };
+        let close = self.layout.match_close[open];
+        if close == usize::MAX || self.layout.inside_inline[open] {
+            return;
+        }
+        let end = self.with_trailing_semicolon(close + 1);
+        let width = self.span_width(open, end);
+        let indent = self.line_indent(open, 1, None, true, None).max(0) as usize;
+        if self.line_len + 1 + width <= limit || indent + width <= limit {
+            return;
+        }
+        self.layout.brace_inline[open] = false;
+        let mut i = open + 1;
+        while i <= close {
+            self.layout.inside_inline[i] = false;
+            self.layout.collapsed[i] = false;
+            // Nested inline braces still handle their own contents.
+            if self.layout.brace_inline[i] {
+                i = self.layout.match_close[i];
+            }
+            i += 1;
+        }
+    }
+
+    fn with_trailing_semicolon(&self, end: usize) -> usize {
+        end + usize::from(
+            self.tokens
+                .get(end)
+                .is_some_and(|token| token.text(self.src) == ";"),
+        )
+    }
+
+    /// Keep the named arguments and property tests of a pattern operand on the same line.
+    fn wrap_pattern_operand(&self, operator: usize, limit: usize) -> bool {
+        let end_byte = self.tokens[operator].ast.pattern_operand_end;
+        let end = self.tokens.partition_point(|token| token.start < end_byte);
+        let punctuation = self
+            .tokens
+            .get(end)
+            .is_some_and(|token| matches!(token.text(self.src), "," | ";"));
+        self.line_len + 1 + self.span_width_first_line(operator, end + usize::from(punctuation))
+            > limit
+    }
+
+    /// Try an invocation or an is-pattern expression on a continuation line before
+    /// breaking inside the expression.
+    fn wrap_arrow_body(&self, i: usize, limit: usize) -> bool {
+        let arrow = self.tokens[i - 1].ast;
+        let end_byte = arrow.arrow_invocation_end.max(arrow.arrow_pattern_end);
         if end_byte == 0 {
             return false;
         }
@@ -2934,11 +3076,27 @@ impl<'a> Emitter<'a> {
         if first_break.is_some_and(|j| self.tokens[j - 1].text(self.src) != "(") {
             return false;
         }
-        let include_semicolon = self
-            .tokens
-            .get(end)
-            .is_some_and(|t| t.text(self.src) == ";");
-        let width = self.span_width_first_line(i, end + usize::from(include_semicolon));
+        let width = self.span_width_first_line(i, self.with_trailing_semicolon(end));
+        if arrow.arrow_pattern_end != 0 && self.line_len + 1 + width > limit {
+            // A property pattern that itself crosses the margin can move as a unit.
+            if let Some(j) = (i..end).rfind(|&j| {
+                self.tokens[j].text(self.src) == "}"
+                    && self.tokens[j].ast.brace == BraceKind::Pattern
+            }) && self.line_len + 1 + self.span_width(i, j + 1) > limit
+            {
+                return false;
+            }
+            // Move a grouped pattern below the arrow before splitting its alternatives.
+            if (i + 1..end)
+                .take_while(|&j| self.tokens[j].ast.pattern_operand_end == 0)
+                .any(|j| {
+                    self.tokens[j - 1].text(self.src) == "is"
+                        && self.tokens[j].text(self.src) == "("
+                })
+            {
+                return true;
+            }
+        }
         let indent = self.line_indent(i, 1, None, true, None).max(0) as usize;
         self.line_len + usize::from(self.should_space(i)) + width > limit && indent + width <= limit
     }
@@ -4910,7 +5068,7 @@ impl<'a> Emitter<'a> {
 
     /// Whether a space separates token `i` from its predecessor on the same line.
     fn should_space(&self, i: usize) -> bool {
-        space_between(self.src, self.tokens, self.layout, self.options, i)
+        space_between(self.src, self.tokens, &self.layout, self.options, i)
     }
 }
 
@@ -5517,6 +5675,9 @@ fn space_between(
         }
     }
     if ct == "[" {
+        if cur.ast.bracket == BracketKind::Attribute && is_binary_op(src, tokens, i - 1) {
+            return binary_gap(options, pt, cur);
+        }
         if pt == "new" {
             return false;
         }
@@ -5852,7 +6013,9 @@ fn is_word(token: &Token) -> bool {
 
 fn empty_paren_space(open: &Token, options: &FormatOptions) -> bool {
     match open.ast.paren {
-        ParenKind::ArgumentList => options.space.method_call_empty_parameter_list_parentheses,
+        ParenKind::ArgumentList | ParenKind::AttributeArguments => {
+            options.space.method_call_empty_parameter_list_parentheses
+        }
         ParenKind::ParameterList | ParenKind::PrimaryConstructorParameterList => {
             options
                 .space
@@ -5871,12 +6034,14 @@ fn colon_before(token: &Token, options: &FormatOptions) -> bool {
             options.space.before_colon_in_conditional,
         ),
         ColonKind::SwitchLabel => rsharp_space(options, "before_colon_in_case", false),
-        ColonKind::AttributeTarget => rsharp_space(options, "before_attribute_colon", false),
+        ColonKind::AttributeTarget | ColonKind::NamedArgument => {
+            rsharp_space(options, "before_attribute_colon", false)
+        }
         ColonKind::Constraint => {
             rsharp_space(options, "before_type_parameter_constraint_colon", true)
         }
         ColonKind::ConstructorInitializer => true,
-        ColonKind::NamedArgument | ColonKind::Label | ColonKind::Pattern => false,
+        ColonKind::Label | ColonKind::Pattern => !token.gap.is_empty(),
         ColonKind::None | ColonKind::Other => false,
     }
 }
@@ -5890,11 +6055,13 @@ fn colon_after(token: &Token, options: &FormatOptions) -> bool {
             options.space.after_colon_in_conditional,
         ),
         ColonKind::SwitchLabel => rsharp_space(options, "after_colon_in_case", true),
-        ColonKind::AttributeTarget => rsharp_space(options, "after_attribute_colon", true),
+        ColonKind::AttributeTarget | ColonKind::NamedArgument => {
+            rsharp_space(options, "after_attribute_colon", true)
+        }
         ColonKind::Constraint => {
             rsharp_space(options, "after_type_parameter_constraint_colon", true)
         }
-        ColonKind::NamedArgument | ColonKind::Pattern | ColonKind::ConstructorInitializer => true,
+        ColonKind::Pattern | ColonKind::ConstructorInitializer => true,
         ColonKind::Label => true,
         ColonKind::None | ColonKind::Other => true,
     }

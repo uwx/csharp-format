@@ -1145,3 +1145,13 @@ fn aligned_queries_use_spaces_after_structural_tabs() {
     let expected = "class Q\n{\n\tobject Join() => from x in a\n\t                 join y in b\n\t\t                 on x\n\t\t                 equals y\n\t                 select y;\n}\n";
     assert_eq!(format(source, &options), expected);
 }
+
+#[test]
+fn narrow_lines_keep_pattern_operands_together() {
+    let source = include_str!("../../../fixtures/pattern_wrapping.cs");
+    let expected = include_str!("../../../fixtures/expected/pattern_wrapping.narrow.cs");
+    let mut options = FormatOptions::default();
+    options.wrap.max_length = Some(60);
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}

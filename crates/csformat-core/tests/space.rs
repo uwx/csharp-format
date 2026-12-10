@@ -404,3 +404,34 @@ fn roslyn_binary_spacing_leaves_arrows_to_their_own_setting() {
         assert_eq!(format_source(source, &options).output, expected);
     }
 }
+
+#[test]
+fn attribute_colon_options_apply_to_targets_and_named_arguments() {
+    let source = include_str!("../../../fixtures/attribute_arguments.cs");
+    let expected = include_str!("../../../fixtures/expected/attribute_arguments.configured.cs");
+    let mut options = options(&[
+        ("before_attribute_colon", true),
+        ("after_attribute_colon", false),
+    ]);
+    options.space.method_call_empty_parameter_list_parentheses = true;
+    assert_eq!(format_source(source, &options).output, expected);
+    let report = csformat_core::verify_source(source, &options);
+    assert!(report.ok, "{}", report.summary());
+}
+
+#[test]
+fn named_subpatterns_keep_their_spacing_with_attribute_colon_options() {
+    let source = include_str!("../../../fixtures/pattern_colons.cs");
+    let expected = include_str!("../../../fixtures/expected/pattern_colons.cs")
+        .replace("F(x: 1) + F(x: 2)", "F(x :1) + F(x :2)");
+    assert_eq!(
+        format(
+            source,
+            &[
+                ("before_attribute_colon", true),
+                ("after_attribute_colon", false)
+            ]
+        ),
+        expected
+    );
+}
