@@ -181,7 +181,7 @@ impl Default for NewlineOptions {
             before_finally: true,
             before_members_in_initializers: true,
             before_members_in_anonymous_types: true,
-            between_query_clauses: false,
+            between_query_clauses: true,
         }
     }
 }
@@ -560,7 +560,7 @@ pub struct WrapOptions {
     /// `resharper_csharp_wrap_after_property_in_chained_method_calls`.
     pub after_property_in_chained_method_calls: bool,
     /// `resharper_csharp_wrap_linq_expressions`.
-    pub linq_expressions: bool,
+    pub linq_expressions: Option<WrapStyle>,
 
     /// `resharper_csharp_max_invocation_arguments_on_line` (0 = no limit).
     pub max_arguments_on_line: Option<usize>,
@@ -619,7 +619,7 @@ impl Default for WrapOptions {
             after_dot_in_method_calls: false,
             before_first_method_call: false,
             after_property_in_chained_method_calls: false,
-            linq_expressions: false,
+            linq_expressions: None,
             max_arguments_on_line: None,
             max_formal_parameters_on_line: None,
             max_primary_constructor_parameters_on_line: None,
@@ -834,7 +834,7 @@ impl Default for KeepOptions {
             primary_constructor_declaration_parens_arrangement: true,
             property_patterns_arrangement: true,
             switch_expression_arrangement: true,
-            user_linebreaks: false,
+            user_linebreaks: true,
         }
     }
 }
@@ -1268,6 +1268,16 @@ impl Default for FormatOptions {
 }
 
 impl FormatOptions {
+    pub(crate) fn query_wrap_style(&self) -> WrapStyle {
+        self.wrap
+            .linq_expressions
+            .unwrap_or(if self.newline.between_query_clauses {
+                WrapStyle::ChopIfLong
+            } else {
+                WrapStyle::WrapIfLong
+            })
+    }
+
     #[must_use]
     pub fn indent_unit(&self) -> IndentUnit {
         match self.indent_style {
@@ -2386,7 +2396,8 @@ pub fn apply_key(
             |v| match v {
                 "before_and_after" => Some(AroundBinary::BeforeAndAfter),
                 "none" => Some(AroundBinary::None),
-                "ignore" => Some(AroundBinary::Ignore),
+                // ReSharper applies its usual binary spacing for Roslyn's ignore value.
+                "ignore" => Some(AroundBinary::BeforeAndAfter),
                 _ => None,
             },
         ),
@@ -2925,8 +2936,24 @@ pub fn apply_key(
             applied,
             &mut options.warnings,
         ),
-        "resharper_wrap_linq_expressions" => set_bool(
+        "resharper_wrap_linq_expressions" => set_enum(
             &mut options.wrap.linq_expressions,
+            value_trim,
+            &key,
+            path,
+            applied,
+            &mut options.warnings,
+            |v| match v {
+                "wrap_if_long" => Some(Some(WrapStyle::WrapIfLong)),
+                "chop_if_long" => Some(Some(WrapStyle::ChopIfLong)),
+                "chop_always" => Some(Some(WrapStyle::ChopAlways)),
+                // Older configurations use a boolean here. The CLI uses its default.
+                "true" | "false" => Some(None),
+                _ => None,
+            },
+        ),
+        "resharper_keep_user_linebreaks" => set_bool(
+            &mut options.keep.user_linebreaks,
             value_trim,
             &key,
             path,
@@ -3070,6 +3097,12 @@ fn apply_dotsettings_key(
     if value.is_empty() {
         return;
     }
+    // JetBrains stores scalar options in an @EntryValue below the setting name.
+    let key = key
+        .strip_prefix("/Default/CodeStyle/CodeFormatting/CSharpFormat/")
+        .map_or(key, |field| {
+            field.strip_suffix("/@EntryValue").unwrap_or(field)
+        });
     let Some(name) = key.rsplit('/').next() else {
         return;
     };
@@ -3084,6 +3117,19 @@ fn apply_dotsettings_key(
     };
     let v = value.trim().to_ascii_lowercase();
     match name.as_str() {
+        "WRAP_LINQ_EXPRESSIONS"
+        | "ALIGN_LINQ_QUERY"
+        | "PLACE_LINQ_INTO_ON_NEW_LINE"
+        | "WRAP_BEFORE_LINQ_EXPRESSION"
+        | "KEEP_USER_LINEBREAKS" => {
+            apply_key(
+                options,
+                &format!("resharper_{}", name.to_ascii_lowercase()),
+                value,
+                path,
+                applied,
+            );
+        }
         "INDENT_SIZE" => {
             if let Ok(n) = value.trim().parse::<usize>() {
                 options.indent_size = n;
@@ -3274,6 +3320,19 @@ mod tests {
             &mut applied,
         );
         assert_eq!(options.space.around_binary_operators, AroundBinary::None);
+    }
+
+    #[test]
+    fn reads_resharper_query_style_from_dotsettings_entry_value() {
+        let mut options = FormatOptions::default();
+        apply_dotsettings_key(
+            &mut options,
+            "/Default/CodeStyle/CodeFormatting/CSharpFormat/WRAP_LINQ_EXPRESSIONS/@EntryValue",
+            "CHOP_ALWAYS",
+            Path::new("Sample.sln.DotSettings"),
+            &mut Vec::new(),
+        );
+        assert_eq!(options.query_wrap_style(), WrapStyle::ChopAlways);
     }
 
     #[test]

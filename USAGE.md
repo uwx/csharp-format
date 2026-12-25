@@ -287,7 +287,8 @@ complete):
 - Spacing: `space_*` (granular overrides on top of the `csharp_space_*` keys)
 - Placement: `place_*` (single-line bodies and accessors, attribute placement,
   type constraints, constructor initializers), `allow_comment_after_lbrace`
-- Arrangement: `keep_existing_*_arrangement`
+- `keep_existing_*_arrangement` controls existing layout. Within LINQ queries,
+  `keep_user_linebreaks = false` lets clauses and operands rejoin.
 - Other layout: `stick_comment`, `special_else_if_treatment`,
   `force_chop_compound_{if,while,do}_expression`, `tab_width`,
   `insert_final_newline`, `trim_trailing_whitespace`, `end_of_line`
@@ -303,9 +304,8 @@ Three groups are deliberately not implemented:
 - Code-style settings that never change whitespace: `arguments_*`,
   `builtin_type_*`, `modifiers_order`, `parentheses_*`, `prefer_*`,
   `qualify_*`, `*_body` style keys, and similar.
-- Keys that do not apply to a full-file C# pass: `keep_user_linebreaks` and
-  `empty_block_style` (C++ variants), `use_indent_from_previous_element`
-  (partial formatting only), `alignment_tab_fill_style` and
+- Keys outside full-file C# formatting include `empty_block_style` (C++),
+  `use_indent_from_previous_element` (partial formatting only), `alignment_tab_fill_style` and
   `allow_far_alignment` (alignment nuances that only matter in extreme or
   tab-indented layouts).
 
@@ -328,10 +328,12 @@ The same applies to `resharper_csharp_max_line_length`,
 onto the same option set, for example:
 
 ```xml
-<wpf:ResourceDictionary xmlns:wpf="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
-  <s:String x:Key="/Default/CodeStyle/CodeFormatting/CSharpFormat/INDENT_SIZE">4</s:String>
-  <s:String x:Key="/Default/CodeStyle/CodeFormatting/CSharpFormat/MAX_LINE_LENGTH">130</s:String>
-  <s:String x:Key="/Default/CodeStyle/CodeFormatting/CSharpFormat/BRACE_STYLE">NEXT_LINE</s:String>
+<wpf:ResourceDictionary xmlns:wpf="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        xmlns:s="clr-namespace:System;assembly=mscorlib">
+  <s:String x:Key="/Default/CodeStyle/CodeFormatting/CSharpFormat/INDENT_SIZE/@EntryValue">4</s:String>
+  <s:String x:Key="/Default/CodeStyle/CodeFormatting/CSharpFormat/MAX_LINE_LENGTH/@EntryValue">130</s:String>
+  <s:String x:Key="/Default/CodeStyle/CodeFormatting/CSharpFormat/WRAP_LINQ_EXPRESSIONS/@EntryValue">CHOP_ALWAYS</s:String>
 </wpf:ResourceDictionary>
 ```
 

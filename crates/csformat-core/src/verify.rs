@@ -13,13 +13,10 @@
 //!
 //! The report is cheap to build and is used both by unit tests and the corpus harness.
 
-use std::borrow::Cow;
-
 use crate::config::FormatOptions;
 use crate::format::format_source;
-use crate::interpolation::split_hole;
-use crate::lexer::lex;
-use crate::syntax::Syntax;
+use crate::lexer::{Token, interpolations, lex};
+use crate::syntax::{Syntax, interpolation_fragment};
 
 /// Outcome of verifying one document.
 #[derive(Clone, Debug, Default)]
@@ -76,118 +73,93 @@ pub fn token_text_matches(input: &str, output: &str, is_last: bool) -> bool {
             return true;
         }
     }
-    let canonical = (canonical_holes(input), canonical_holes(output));
-    if canonical.0 == canonical.1 {
-        return true;
+    let a = crate::raw_string::with_indent(input, "");
+    let b = crate::raw_string::with_indent(output, "");
+    if a.is_some() != b.is_some() {
+        return false;
     }
-    // Raw strings may be re-indented as a whole; compare the resulting value.
-    if let (Some(a), Some(b)) = (
-        raw_string_value(&canonical.0),
-        raw_string_value(&canonical.1),
-    ) {
-        if a == b {
-            return true;
-        }
+    let left = a.as_deref().unwrap_or(input);
+    let right = b.as_deref().unwrap_or(output);
+    if left == right || interpolated_text_matches(left, right) {
+        return true;
     }
     is_last
         && ((output.starts_with(input) && matches!(&output[input.len()..], "\n" | "\r\n"))
             || (input.starts_with(output) && matches!(&input[output.len()..], "\n" | "\r\n")))
 }
 
-/// An interpolated string with the tokens of its holes set apart by a separator instead of
-/// the written whitespace. Literal text and format specifiers are copied exactly.
-fn canonical_holes(text: &str) -> Cow<'_, str> {
-    if !text.starts_with(['$', '@']) {
-        return Cow::Borrowed(text);
+/// Compare embedded code as tokens. Everything between expressions, including
+/// formatting instructions after a colon, must match byte for byte.
+fn interpolated_text_matches(left: &str, right: &str) -> bool {
+    let (Some(a), Some(b)) = (interpolations(left), interpolations(right)) else {
+        return false;
+    };
+    if a.is_empty() || a.len() != b.len() {
+        return false;
     }
-    let mut out = String::with_capacity(text.len() * 2);
-    let mut copied = 0;
-    for hole in lex(text).holes {
-        out.push_str(&text[copied..hole.start]);
-        let content = &text[hole.clone()];
-        let tokens = lex(content).tokens;
-        let format = split_hole(content, &tokens).format;
-        for token in tokens.iter().filter(|token| token.end <= format.start) {
-            out.push_str(&canonical_holes(token.text(content)));
-            out.push('\u{1f}');
+    let (mut last_a, mut last_b) = (0, 0);
+    for (x, y) in a.iter().zip(&b) {
+        if left[last_a..x.code.start] != right[last_b..y.code.start] {
+            return false;
         }
-        out.push_str(&content[format]);
-        copied = hole.end;
+        let (l, r) = (&left[x.code.clone()], &right[y.code.clone()]);
+        if l != r && !interpolation_code_matches(l, r) {
+            return false;
+        }
+        last_a = x.code.end;
+        last_b = y.code.end;
     }
-    out.push_str(&text[copied..]);
-    Cow::Owned(out)
+    left[last_a..] == right[last_b..]
 }
 
-/// Value of a multi-line raw string, with the closing delimiter's indentation removed.
-fn raw_string_value(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut prefix = 0;
-    while prefix < bytes.len() && bytes[prefix] == b'$' {
-        prefix += 1;
+fn interpolation_code_matches(left: &str, right: &str) -> bool {
+    // A shift or conditional access remains one operator. In type context the
+    // same spelling may represent consecutive generic or nullable-array delimiters.
+    if [left, right]
+        .iter()
+        .any(|s| s.contains(">>") || s.contains("?["))
+    {
+        let (a, ar) = interpolation_fragment(left);
+        let (b, br) = interpolation_fragment(right);
+        let la = Syntax::parse(&a).lex_range(&a, ar);
+        let lb = Syntax::parse(&b).lex_range(&b, br);
+        return la.errors.is_empty()
+            && lb.errors.is_empty()
+            && tokens_match(&a, &la.tokens, &b, &lb.tokens, false);
     }
-    if !text[prefix..].starts_with("\"\"\"") {
-        return None;
-    }
-    let last_break = text.rfind('\n')?;
-    let head = &text[..last_break];
-    let tail = &text[last_break + 1..];
-    let closing = tail.trim_start_matches([' ', '\t']);
-    if !closing.starts_with("\"\"\"") || !closing.bytes().all(|b| b == b'"') {
-        return None;
-    }
-    let old_indent = tail.chars().count() - closing.chars().count();
-    let mut value = String::new();
-    for (index, line) in head.split('\n').enumerate() {
-        if index > 0 {
-            value.push('\n');
-        }
-        let mut removed = 0;
-        let mut rest = line;
-        while removed < old_indent {
-            match rest.as_bytes().first() {
-                Some(b' ') => {
-                    rest = &rest[1..];
-                    removed += 1;
-                }
-                Some(b'\t') => {
-                    rest = &rest[1..];
-                    removed += 4;
-                }
-                _ => break,
-            }
-        }
-        value.push_str(rest);
-    }
-    Some(value)
+    let a = lex(left);
+    let b = lex(right);
+    a.errors.is_empty()
+        && b.errors.is_empty()
+        && tokens_match(left, &a.tokens, right, &b.tokens, false)
+}
+
+fn tokens_match(left: &str, a: &[Token], right: &str, b: &[Token], document: bool) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).enumerate().all(|(i, (p, q))| {
+            p.kind == q.kind
+                && token_text_matches(p.text(left), q.text(right), document && i + 1 == a.len())
+        })
 }
 
 /// Format `source` and check the formatter's invariants.
 #[must_use]
 pub fn verify_source(source: &str, options: &FormatOptions) -> VerifyReport {
     let first = format_source(source, options);
-    let input = lex(source);
-    let output = lex(&first.output);
+    let mut input = lex(source);
+    let mut output = lex(&first.output);
+    let input_syntax = Syntax::parse(source);
+    let output_syntax = Syntax::parse(&first.output);
+    input_syntax.split_type_delimiters(source, &mut input.tokens);
+    output_syntax.split_type_delimiters(&first.output, &mut output.tokens);
 
-    let lossless = input.tokens.len() == output.tokens.len()
-        && input
-            .tokens
-            .iter()
-            .zip(&output.tokens)
-            .enumerate()
-            .all(|(i, (a, b))| {
-                a.kind == b.kind
-                    && token_text_matches(
-                        a.text(source),
-                        b.text(&first.output),
-                        i + 1 == input.tokens.len(),
-                    )
-            });
+    let lossless = tokens_match(source, &input.tokens, &first.output, &output.tokens, true);
 
     let second = format_source(&first.output, options);
     let idempotent = second.output == first.output;
 
-    let input_parse_errors = Syntax::parse(source).error_count();
-    let output_parse_errors = Syntax::parse(&first.output).error_count();
+    let input_parse_errors = input_syntax.error_count();
+    let output_parse_errors = output_syntax.error_count();
     let parse_error_regression = output_parse_errors > input_parse_errors;
 
     let ok = lossless
@@ -214,6 +186,52 @@ pub fn verify_source(source: &str, options: &FormatOptions) -> VerifyReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_literal_comparison_preserves_data_tabs_and_suffixes() {
+        let input = "\"\"\"\r\n\t\tvalue\r\n\t\t\t\r\n\t\t\"\"\"U8";
+        let aligned = "\"\"\"\r\n    value\r\n    \t\r\n    \"\"\"U8";
+        assert!(token_text_matches(input, aligned, false));
+        assert!(!token_text_matches(
+            input,
+            &aligned.replace("value", "\tvalue"),
+            false
+        ));
+        assert!(!token_text_matches(
+            input,
+            &aligned.replace("U8", "u8"),
+            false
+        ));
+    }
+
+    #[test]
+    fn interpolation_comparison_preserves_literal_data_and_expression_tokens() {
+        let source = r#"$"prefix { n /*same*/ + 1 ,5:  X  }""#;
+        let compact = r#"$"prefix {n /*same*/+1,5:  X  }""#;
+        assert!(token_text_matches(source, compact, false));
+        for changed in ["prefix ", "/*same*/", "+", "1", ",5", "  X  "] {
+            assert!(!token_text_matches(
+                source,
+                &compact.replace(changed, ""),
+                false
+            ));
+        }
+        assert!(!token_text_matches(
+            r#"$"{@"a b"}""#,
+            r#"$"{@"ab"}""#,
+            false
+        ));
+        assert!(!token_text_matches(
+            r#"$"{n >> 1}""#,
+            r#"$"{n > > 1}""#,
+            false
+        ));
+        assert!(token_text_matches(
+            r#"$"{typeof(G<G<int> >)}""#,
+            r#"$"{typeof(G<G<int>>)}""#,
+            false
+        ));
+    }
 
     #[test]
     fn verifies_clean_source() {

@@ -8,7 +8,8 @@
 //! Parse errors are tolerated. Tokens that fall inside `ERROR`/`MISSING` regions keep their
 //! default annotation and the formatter falls back to local heuristics.
 
-use crate::lexer::{Token, TokenKind};
+use crate::lexer::{Lexed, Token, TokenKind, lex};
+use std::ops::Range;
 use tree_sitter::{Node, Parser, Tree, TreeCursor};
 
 /// Where ReSharper places a declaration's attribute sections.
@@ -129,12 +130,22 @@ pub struct AstInfo {
     pub lambda_parameter_list: bool,
     /// The parentheses of a tuple type (`(int A, int B)`).
     pub tuple_type: bool,
+    /// Parentheses of an unqualified `nameof(...)` expression.
+    pub nameof_operand: bool,
     pub bracket: BracketKind,
+    /// Opening bracket of an array rank with explicit dimension expressions.
+    pub sized_array_rank: bool,
     pub angle: AngleKind,
     pub colon: ColonKind,
     pub comma: CommaKind,
     pub semicolon: SemicolonKind,
     pub operator: OperatorKind,
+    /// The range expression has an operand before its `..`.
+    pub range_has_left: bool,
+    /// The range expression has an operand after its `..`.
+    pub range_has_right: bool,
+    /// This cast names a type that cannot be read as a parenthesized value.
+    pub unambiguous_cast_type: bool,
     /// The token is the first token of a member/local-function declaration.
     pub member_start: bool,
     /// The token is the declared name of a type declaration (`class Foo`, `delegate void F`).
@@ -186,6 +197,10 @@ pub struct AstInfo {
     pub stmt_parent_end: usize,
     /// Whether the token belongs to a LINQ query expression.
     pub in_query: bool,
+    /// Role of this token within its innermost query.
+    pub query_token: QueryToken,
+    /// End byte of the invocation directly following an expression-body arrow.
+    pub arrow_invocation_end: usize,
     /// Start byte of the innermost statement that contains the token.
     pub stmt_owner_start: usize,
     /// End byte of the statement that starts at this token.
@@ -321,6 +336,9 @@ pub enum ParenKind {
     BracketedParameterList,
     Parenthesized,
     Tuple,
+    TupleType,
+    TuplePattern,
+    TypedPositionalPattern,
     Cast,
     If,
     While,
@@ -387,6 +405,7 @@ pub enum ColonKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CommaKind {
+    InterpolationAlignment,
     #[default]
     None,
     ArgumentList,
@@ -428,10 +447,44 @@ pub enum OperatorKind {
     UnaryPrefix,
     UnaryPostfix,
     Pointer,
+    FunctionPointer,
     MemberAccess,
     Range,
+    Spread,
+    SlicePattern,
+    RelationalPattern,
     Nullable,
     Ternary,
+}
+
+/// Layout boundaries in the innermost query. Clause operands carry the byte
+/// offset of their initial `from`, even when another query surrounds them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueryToken {
+    #[default]
+    None,
+    From {
+        end: usize,
+        multiline: bool,
+    },
+    Clause(usize),
+    Into(usize),
+    Operand(usize),
+    LetValue {
+        owner: usize,
+        end: usize,
+    },
+    Direction(usize),
+}
+
+/// Parse a standalone interpolation expression (including its optional alignment)
+/// with the same grammar context it would have inside a document.
+pub(crate) fn interpolation_fragment(code: &str) -> (String, Range<usize>) {
+    let prefix = "class C { string M() => $\"{";
+    (
+        format!("{prefix}{code}}}\"; }}"),
+        prefix.len()..prefix.len() + code.len(),
+    )
 }
 
 /// A parsed document plus the ability to annotate its tokens.
@@ -513,6 +566,66 @@ impl Syntax {
         None
     }
 
+    /// Lex embedded C# with document-relative byte offsets and contextual delimiters.
+    pub(crate) fn lex_range(&self, source: &str, range: Range<usize>) -> Lexed {
+        let mut code = lex(&source[range.clone()]);
+        for t in &mut code.tokens {
+            t.start += range.start;
+            t.end += range.start;
+        }
+        self.split_type_delimiters(source, &mut code.tokens);
+        code
+    }
+
+    /// Longest-match punctuation can span several C# type delimiters. Only
+    /// separate them when the parser identifies every byte as a type delimiter.
+    pub(crate) fn split_type_delimiters(&self, source: &str, tokens: &mut Vec<Token>) {
+        let mut expanded = Vec::new();
+        let mut copied = 0;
+        for (i, token) in tokens.iter().enumerate() {
+            if token.kind != TokenKind::Punct || !matches!(token.text(source), ">>" | ">>>" | "?[")
+            {
+                continue;
+            }
+            let is_type_delimiter = |offset| {
+                let Some(leaf) = self.root().descendant_for_byte_range(offset, offset + 1) else {
+                    return false;
+                };
+                leaf.byte_range() == (offset..offset + 1)
+                    && leaf.parent().is_some_and(|p| {
+                        matches!(
+                            (leaf.kind(), p.kind()),
+                            (
+                                ">",
+                                "type_argument_list"
+                                    | "type_parameter_list"
+                                    | "function_pointer_type"
+                            ) | ("?", "nullable_type")
+                                | ("[", "array_rank_specifier")
+                        )
+                    })
+            };
+            if !(token.start..token.end).all(is_type_delimiter) {
+                continue;
+            }
+            expanded.extend_from_slice(&tokens[copied..i]);
+            for pos in token.start..token.end {
+                let mut part = token.clone();
+                part.start = pos;
+                part.end = pos + 1;
+                if pos != token.start {
+                    part.gap = Default::default();
+                }
+                expanded.push(part);
+            }
+            copied = i + 1;
+        }
+        if copied > 0 {
+            expanded.extend_from_slice(&tokens[copied..]);
+            *tokens = expanded;
+        }
+    }
+
     /// Annotate every token with syntax context.
     pub fn annotate(&self, source: &str, tokens: &mut [Token]) {
         // Tokens are in source order, so one cursor can walk the tree monotonically instead
@@ -521,6 +634,9 @@ impl Syntax {
         let mut cursor = self.tree.walk();
         for token in tokens.iter_mut() {
             token.ast = self.annotate_token(&mut cursor, source, token);
+        }
+        if source.contains("..") {
+            recover_list_slices(source, tokens);
         }
         annotate_tuple_type_calls(source, tokens);
     }
@@ -551,6 +667,9 @@ impl Syntax {
         // Walk the ancestors with the cursor. `Node::parent` re-descends from the tree root
         // (O(depth)), so using it in this loop would make annotation quadratic on deep trees;
         // cursor moves are O(1).
+        let leaf_kind = cursor.node().kind();
+        let mut typed_positional = false;
+        let mut list_as_collection = false;
         let mut parent_kind = "";
         let mut grandparent_kind = "";
         let mut parent_start = token.start;
@@ -567,6 +686,10 @@ impl Syntax {
         let mut stmt_parent_end = 0usize;
         let mut stmt_start_end = 0usize;
         let mut in_query = false;
+        let mut query_clause_start = None;
+        let mut query_operand = false;
+        let mut let_value_end = None;
+        let mut child_start = token.start;
         let mut stmt_owner_start = usize::MAX;
         let mut stmt_start_multiline = false;
         let mut stmt_start_has_block = false;
@@ -583,8 +706,91 @@ impl Syntax {
             if depth == 1 {
                 parent_kind = kind;
                 parent_start = node.start_byte();
+                info.operator = operator_kind(token, kind);
+                if kind == "arrow_expression_clause"
+                    && token.text(source) == "=>"
+                    && let Some(body) = node.named_child(0)
+                    && body.kind() == "invocation_expression"
+                {
+                    info.arrow_invocation_end = body.end_byte();
+                }
+                if kind == "array_rank_specifier" && node.start_byte() == token.start {
+                    info.sized_array_rank = node
+                        .named_children(&mut node.walk())
+                        .any(|child| !child.is_extra() && !child.is_missing());
+                }
+                if kind == "range_expression" && token.text(source) == ".." {
+                    info.range_has_left = node.start_byte() < token.start;
+                    info.range_has_right = node.end_byte() > token.end;
+                }
+                if kind == "cast_expression" && token.text(source) == ")" {
+                    info.unambiguous_cast_type =
+                        node.child_by_field_name("type")
+                            .is_some_and(|ty| match ty.kind() {
+                                "array_type"
+                                | "nullable_type"
+                                | "pointer_type"
+                                | "function_pointer_type" => true,
+                                "predefined_type" => {
+                                    !matches!(source.get(ty.byte_range()), Some("nint" | "nuint"))
+                                }
+                                _ => false,
+                            });
+                }
             } else if depth == 2 {
                 grandparent_kind = kind;
+                if matches!(leaf_kind, "(" | ")") {
+                    let head = match (parent_kind, kind) {
+                        ("positional_pattern_clause", "recursive_pattern")
+                        | ("parenthesized_variable_designation", "declaration_pattern") => {
+                            node.child_by_field_name("type")
+                        }
+                        ("argument_list", "invocation_expression") => {
+                            node.child_by_field_name("function")
+                        }
+                        _ => None,
+                    };
+                    if let Some(head) = head {
+                        // In a switch arm the grammar can read nameof(C) as a
+                        // declaration pattern with a parenthesized designation.
+                        info.nameof_operand = head.kind() == "identifier"
+                            && source.get(head.byte_range()) == Some("nameof");
+                        typed_positional = parent_kind == "positional_pattern_clause"
+                            || matches!(head.kind(), "is_pattern_expression" | "is_expression");
+                    }
+                }
+            } else if depth == 3
+                && info.operator == OperatorKind::Range
+                && !info.range_has_left
+                && !info.range_has_right
+                && node.start_byte() == token.start
+                && matches!(
+                    (kind, grandparent_kind),
+                    (
+                        "expression_element",
+                        "element_access_expression" | "invocation_expression"
+                    ) | ("constant_pattern", "binary_expression")
+                )
+            {
+                // A nested list, parenthesized or relational subpattern can parse as
+                // indexing, invoking or comparing a bare range at the start of the element.
+                info.operator = OperatorKind::SlicePattern;
+            }
+            // A type followed only by constant subpatterns can parse as an invocation.
+            if depth == 3
+                && kind == "constant_pattern"
+                && parent_kind == "argument_list"
+                && grandparent_kind == "invocation_expression"
+                && matches!(leaf_kind, "(" | ")")
+            {
+                typed_positional = true;
+            }
+            if kind == "constant_pattern"
+                && parent_kind == "collection_expression"
+                && leaf_kind == "["
+                && node.start_byte() == token.start
+            {
+                list_as_collection = true;
             }
             if kind == "ERROR" || node.is_missing() {
                 info.in_error = true;
@@ -595,9 +801,57 @@ impl Syntax {
             if is_statement_kind(kind) && stmt_owner_start == usize::MAX {
                 stmt_owner_start = node.start_byte();
             }
-            if kind == "query_expression" {
-                in_query = true;
+            if !in_query
+                && matches!(
+                    kind,
+                    "from_clause"
+                        | "join_clause"
+                        | "join_into_clause"
+                        | "where_clause"
+                        | "let_clause"
+                        | "order_by_clause"
+                        | "group_clause"
+                        | "select_clause"
+                )
+            {
+                query_clause_start = Some(node.start_byte());
+                query_operand |= child_start == token.start;
+                if kind == "let_clause"
+                    && child_start == token.start
+                    && node.named_child(1).is_some_and(|child| {
+                        child.start_byte() == token.start
+                            && matches!(child.kind(), "cast_expression" | "invocation_expression")
+                    })
+                {
+                    let_value_end = Some(node.end_byte());
+                }
             }
+            if !in_query && kind == "query_expression" {
+                in_query = true;
+                let start = node.start_byte();
+                info.query_token = if token.start == start {
+                    QueryToken::From {
+                        end: node.end_byte(),
+                        multiline: node.start_position().row != node.end_position().row,
+                    }
+                } else if query_clause_start == Some(token.start) {
+                    QueryToken::Clause(start)
+                } else if parent_kind == "query_expression" && leaf_kind == "into" {
+                    QueryToken::Into(start)
+                } else if parent_kind == "order_by_clause"
+                    && matches!(leaf_kind, "ascending" | "descending")
+                {
+                    QueryToken::Direction(start)
+                } else if let Some(end) = let_value_end {
+                    QueryToken::LetValue { owner: start, end }
+                } else if (query_operand || parent_kind == "query_expression") && !token.is_trivia()
+                {
+                    QueryToken::Operand(start)
+                } else {
+                    QueryToken::None
+                };
+            }
+            child_start = node.start_byte();
             if kind == "arrow_expression_clause" {
                 info.flags |= flags::EXPRESSION_BODIED;
             }
@@ -608,7 +862,7 @@ impl Syntax {
             if is_unit_declaration(kind) {
                 let multiline = source
                     .get(node.byte_range())
-                    .is_some_and(|text| text.contains('\n'));
+                    .is_some_and(|text| text.contains(['\n', '\r']));
                 if node.start_byte() == token.start {
                     decl_start = decl_kind_of(kind, node);
                     decl_multiline = multiline;
@@ -621,7 +875,7 @@ impl Syntax {
             if is_statement_kind(kind) {
                 let multiline = source
                     .get(node.byte_range())
-                    .is_some_and(|text| text.contains('\n'));
+                    .is_some_and(|text| text.contains(['\n', '\r']));
                 if node.start_byte() == token.start {
                     stmt_start = stmt_kind(kind);
                     stmt_start_end = node.end_byte();
@@ -651,7 +905,7 @@ impl Syntax {
                 info.switch_section = true;
                 info.switch_section_inline = source
                     .get(node.byte_range())
-                    .is_none_or(|text| !text.contains('\n'));
+                    .is_none_or(|text| !text.contains(['\n', '\r']));
                 let mut section_cursor = node.walk();
                 let mut first_block = None;
                 let mut last_block = None;
@@ -720,7 +974,11 @@ impl Syntax {
 
         info.brace = brace_kind(parent_kind, grandparent_kind);
         info.brace_owner = brace_owner(parent_kind, grandparent_kind);
-        info.paren = paren_kind(parent_kind, grandparent_kind);
+        info.paren = if typed_positional {
+            ParenKind::TypedPositionalPattern
+        } else {
+            paren_kind(parent_kind, grandparent_kind)
+        };
         info.pattern_operator = matches!(parent_kind, "and_pattern" | "or_pattern");
         info.tuple_type = parent_kind == "tuple_type";
         info.lambda_parameter_list = parent_kind == "parameter_list"
@@ -728,14 +986,17 @@ impl Syntax {
                 grandparent_kind,
                 "lambda_expression" | "anonymous_method_expression"
             );
-        info.bracket = bracket_kind(parent_kind);
+        info.bracket = if list_as_collection {
+            BracketKind::ListPattern
+        } else {
+            bracket_kind(parent_kind)
+        };
         info.member_attribute =
             info.bracket == BracketKind::Attribute && is_member_declaration(grandparent_kind);
         info.colon = colon_kind(parent_kind);
         info.comma = comma_kind(parent_kind);
         info.semicolon = semicolon_kind(parent_kind);
         info.angle = angle_kind(parent_kind, token.start == parent_start);
-        info.operator = operator_kind(token, parent_kind);
         info.decl =
             nearest_decl_node.map_or(DeclKind::None, |node| decl_kind_of(nearest_decl, node));
         info.decl_start = decl_start;
@@ -935,7 +1196,10 @@ fn paren_kind(parent: &str, grandparent: &str) -> ParenKind {
             }
         }
         "parenthesized_expression" => ParenKind::Parenthesized,
-        "tuple_expression" | "tuple_pattern" => ParenKind::Tuple,
+        "tuple_type" => ParenKind::TupleType,
+        "tuple_pattern" => ParenKind::TuplePattern,
+        "tuple_expression" if grandparent == "constant_pattern" => ParenKind::TuplePattern,
+        "tuple_expression" => ParenKind::Tuple,
         "cast_expression" => ParenKind::Cast,
         "if_statement" => ParenKind::If,
         "while_statement" => ParenKind::While,
@@ -991,6 +1255,7 @@ fn colon_kind(parent: &str) -> ColonKind {
 
 fn comma_kind(parent: &str) -> CommaKind {
     match parent {
+        "interpolation_alignment_clause" => CommaKind::InterpolationAlignment,
         "argument_list" => CommaKind::ArgumentList,
         "parameter_list" | "bracketed_parameter_list" => CommaKind::ParameterList,
         "base_list" => CommaKind::BaseList,
@@ -1055,7 +1320,7 @@ fn pointer_is_declaration(leaf: Node<'_>) -> bool {
     let Some(pointer) = leaf.parent() else {
         return true;
     };
-    if pointer.kind() != "pointer_type" && pointer.kind() != "function_pointer_type" {
+    if pointer.kind() != "pointer_type" {
         return true;
     }
     let Some(owner) = pointer.parent() else {
@@ -1071,6 +1336,59 @@ fn pointer_is_declaration(leaf: Node<'_>) -> bool {
     has_modifier
 }
 
+/// Recover the inner list in `[.. [pattern]]` when the grammar reads the slice as
+/// a range followed by an indexer or recovers at the inner closing bracket.
+fn recover_list_slices(source: &str, tokens: &mut [Token]) {
+    let mut groups = Vec::new();
+    let mut previous = None::<usize>;
+    let mut prior = None::<usize>;
+    for i in 0..tokens.len() {
+        if tokens[i].is_trivia() {
+            continue;
+        }
+        let text = tokens[i].text(source);
+        let pt = previous.map_or("", |p| tokens[p].text(source));
+        let in_list = groups.last() == Some(&true);
+        match text {
+            "[" => {
+                if in_list
+                    && pt == ".."
+                    && prior.is_some_and(|j| matches!(tokens[j].text(source), "[" | ","))
+                    && let Some(slice) = previous
+                {
+                    tokens[slice].ast.operator = OperatorKind::SlicePattern;
+                    tokens[slice].ast.range_has_left = false;
+                    tokens[slice].ast.range_has_right = false;
+                    tokens[i].ast.bracket = BracketKind::ListPattern;
+                }
+                if matches!(pt, "or" | "and")
+                    && prior.is_some_and(|j| {
+                        tokens[j].text(source) == "]"
+                            && tokens[j].ast.bracket == BracketKind::ListPattern
+                    })
+                {
+                    tokens[i].ast.bracket = BracketKind::ListPattern;
+                }
+                groups.push(tokens[i].ast.bracket == BracketKind::ListPattern);
+            }
+            "(" | "{" | "?[" => groups.push(false),
+            ")" | "}" | "]" => {
+                if groups.pop() == Some(true) && text == "]" {
+                    tokens[i].ast.bracket = BracketKind::ListPattern;
+                }
+            }
+            "<" | ">" | "<=" | ">="
+                if in_list && matches!(pt, "[" | "," | "and" | "or" | "not" | "..") =>
+            {
+                tokens[i].ast.operator = OperatorKind::RelationalPattern;
+            }
+            _ => {}
+        }
+        prior = previous;
+        previous = Some(i);
+    }
+}
+
 fn operator_kind(token: &Token, parent: &str) -> OperatorKind {
     // Expression nodes span their operands too; only the punctuation token itself is the
     // operator. Without this, `ref _lexer!` tagged `_lexer` as a postfix operator and the
@@ -1079,12 +1397,17 @@ fn operator_kind(token: &Token, parent: &str) -> OperatorKind {
         return OperatorKind::None;
     }
     match parent {
-        "pointer_type" | "function_pointer_type" => OperatorKind::Pointer,
+        "pointer_type" => OperatorKind::Pointer,
+        "function_pointer_type" | "calling_convention" => OperatorKind::FunctionPointer,
         "binary_expression" | "assignment_expression" | "is_pattern_expression" => {
             OperatorKind::Binary
         }
         "prefix_unary_expression" => OperatorKind::UnaryPrefix,
         "postfix_unary_expression" => OperatorKind::UnaryPostfix,
+        "range_expression" => OperatorKind::Range,
+        "spread_element" => OperatorKind::Spread,
+        "slice_pattern" => OperatorKind::SlicePattern,
+        "relational_pattern" => OperatorKind::RelationalPattern,
         "member_access_expression" | "conditional_access_expression" => OperatorKind::MemberAccess,
         "nullable_type" => OperatorKind::Nullable,
         "conditional_expression" => OperatorKind::Ternary,

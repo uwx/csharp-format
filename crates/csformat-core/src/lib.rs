@@ -7,14 +7,15 @@
 //!    paren roles, colons, operators). Parse errors are tolerated.
 //! 3. [`config`] resolves `.editorconfig` (Roslyn and ReSharper keys) and `.DotSettings`.
 //! 4. [`format`] decides newlines, indentation and spacing, then re-emits the source by
-//!    inserting/removing whitespace only. Inside a token, only the whitespace of block
-//!    comments and of the code in interpolation holes changes.
+//!    changing whitespace only, including block comment margins, the layout of code inside
+//!    interpolations and raw string margins.
 
 pub mod config;
 mod expr;
 pub mod format;
 mod interpolation;
 pub mod lexer;
+mod raw_string;
 pub mod syntax;
 pub mod verify;
 

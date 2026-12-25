@@ -1444,3 +1444,63 @@ fn overlong_calls_and_patterns_break_like_resharper() {
     assert_eq!(format(source, &options), expected);
     assert_eq!(format(expected, &options), expected);
 }
+
+#[test]
+fn query_wrap_style_controls_clause_and_into_breaks() {
+    let source = "class C\n{\n    object M() => from x in xs group x by x into g select g;\n}\n";
+    let mut options = options();
+    let mut applied = Vec::new();
+    for (key, value) in [
+        ("resharper_csharp_wrap_linq_expressions", "chop_always"),
+        ("resharper_csharp_wrap_before_linq_expression", "true"),
+        ("resharper_csharp_place_linq_into_on_new_line", "false"),
+    ] {
+        apply_key(
+            &mut options,
+            key,
+            value,
+            Path::new(".editorconfig"),
+            &mut applied,
+        );
+    }
+    assert_eq!(
+        format(source, &options),
+        "class C\n{\n    object M() =>\n        from x in xs\n        group x by x into g\n        select g;\n}\n"
+    );
+}
+
+#[test]
+fn query_wrap_if_long_fills_each_line_with_clauses() {
+    let mut options = options();
+    options.wrap.max_length = Some(50);
+    options.wrap.linq_expressions = Some(WrapStyle::WrapIfLong);
+    let source =
+        "class B\n{\n    object D() => Call(from x in xs where x > 0 where x < 10 select x);\n}\n";
+    let expected = "class B\n{\n    object D() => Call(from x in xs where x > 0\n        where x < 10 select x);\n}\n";
+    assert_eq!(format(source, &options), expected);
+}
+
+#[test]
+fn reflowing_a_query_removes_member_spacing_created_by_clause_breaks() {
+    let mut options = options();
+    apply_key(
+        &mut options,
+        "resharper_csharp_keep_user_linebreaks",
+        "false",
+        Path::new(".editorconfig"),
+        &mut Vec::new(),
+    );
+    let source = "class Q\n{\n    int[] a;\n    object M() => from x in a\n where x > 0\n select x;\n    int Next() => 1;\n}\n";
+    let expected = "class Q\n{\n    int[] a;\n    object M() => from x in a where x > 0 select x;\n    int Next() => 1;\n}\n";
+    assert_eq!(format(source, &options), expected);
+}
+
+#[test]
+fn aligned_queries_use_spaces_after_structural_tabs() {
+    let mut options = options();
+    options.indent_style = csformat_core::config::IndentStyle::Tab;
+    options.align.linq_query = true;
+    let source = "class Q\n{\n    object Join() => from x in a\n join y in b\n on x\n equals y\n select y;\n}\n";
+    let expected = "class Q\n{\n\tobject Join() => from x in a\n\t                 join y in b\n\t\t                 on x\n\t\t                 equals y\n\t                 select y;\n}\n";
+    assert_eq!(format(source, &options), expected);
+}

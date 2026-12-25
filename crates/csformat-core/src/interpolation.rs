@@ -328,6 +328,8 @@ fn push_hole(out: &mut Output, content: &str, parts: &Hole, tokens: &[Token]) {
     };
     if closing {
         out.break_line(indent);
+        // The brace is back on the level of the statement, and so is what follows it.
+        out.in_code = indent > statement;
     }
     out.push(&content[parts.format.clone()], false);
 }
@@ -354,9 +356,9 @@ mod tests {
     }
 
     #[test]
-    fn braces_of_raw_strings_are_not_joined() {
+    fn braces_of_raw_strings_are_spaced_as_ordinary_code() {
         let source = "$\"\"\"{new A{B=1} }\"\"\"";
-        assert_eq!(holes(source), source);
+        assert_eq!(holes(source), "$\"\"\"{new A { B = 1 }}\"\"\"");
     }
 
     #[test]

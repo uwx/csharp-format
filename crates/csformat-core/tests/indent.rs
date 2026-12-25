@@ -126,6 +126,26 @@ fn raw_literal_string_indent_styles() {
 }
 
 #[test]
+fn embedded_control_characters_survive_line_ending_conversion() {
+    let source = "class C{string S()=>\"a\u{1}b\"; /* a\u{1}b */}";
+    let mut options = options(&[]);
+    options.end_of_line = csformat_core::config::EndOfLine::Crlf;
+    let result = format_source(source, &options).output;
+    assert!(result.contains("\r\n"));
+    assert!(result.contains("\"a\u{1}b\""));
+    assert!(result.contains("/* a\u{1}b */"));
+}
+
+#[test]
+fn raw_string_alignment_uses_utf16_columns_and_tab_stops() {
+    let source = "class C\n{\n\tstring M() => F(\"😀\", \"\"\"\n\t\tX\n\t\t\"\"\");\n}";
+    let mut options = options(&[]);
+    options.indent_style = csformat_core::config::IndentStyle::Tab;
+    let expected = "class C\n{\n\tstring M() => F(\"😀\", \"\"\"\n\t                      X\n\t                      \"\"\");\n}";
+    assert_eq!(format_source(source, &options).output, expected);
+}
+
+#[test]
 fn linq_clauses_indent_from_the_statement() {
     let source = "class C\n{\n    void M()\n    {\n        var q = from x in xs\n                where x > 0\n                select x;\n    }\n}\n";
     let expected = "class C\n{\n    void M()\n    {\n        var q = from x in xs\n            where x > 0\n            select x;\n    }\n}\n";

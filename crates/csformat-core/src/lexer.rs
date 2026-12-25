@@ -1,9 +1,8 @@
 //! A lossless, error-tolerant lexer for C# 7 through C# 15 / .NET 11.
 //!
 //! The lexer never rewrites source text. Every byte of the input is accounted for either as
-//! whitespace in a [`Gap`], as a token, or as an explicit lexical error. This makes the
-//! formatter's core invariant expressible as: *the formatter only ever inserts or removes
-//! whitespace between tokens*.
+//! whitespace in a [`Gap`], as a token, or as an explicit lexical error. Interpolated strings
+//! are scanned as a single outer token. Their embedded C# expressions can be lexed separately.
 //!
 //! The scanner understands the constructs that matter for finding token boundaries:
 //!
@@ -312,7 +311,7 @@ impl<'a> Lexer<'a> {
             pos,
             line: 1,
             errors: Vec::new(),
-            tokens: Vec::with_capacity(src.len() / 4 + 16),
+            tokens: Vec::new(),
             holes: Vec::new(),
             hole_depth: 0,
             has_bom,
@@ -320,6 +319,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn run(mut self) -> Lexed {
+        self.tokens.reserve(self.src.len() / 4 + 16);
         let mut gap = Gap::default();
         loop {
             gap.take(self.skip_whitespace());
@@ -500,13 +500,7 @@ impl<'a> Lexer<'a> {
             '/' if self.peek_byte(1) == Some(b'*') => self.scan_block_comment(),
             '#' if at_line_start => self.scan_directive(),
             '\'' => self.scan_char(),
-            '"' => {
-                if self.quote_run() >= 3 {
-                    self.scan_string_literal();
-                } else {
-                    self.scan_string_literal();
-                }
-            }
+            '"' => self.scan_string_literal(),
             '@' if self.peek_byte(1) == Some(b'"') => self.scan_string_literal(),
             '@' if self.peek_byte(1) == Some(b'$') && self.peek_byte(2) == Some(b'"') => {
                 self.scan_string_literal();
@@ -704,15 +698,12 @@ impl<'a> Lexer<'a> {
         n
     }
 
-    /// Whether the `$` and `@` at the current position introduce a string literal.
-    fn at_string_prefix(&self) -> bool {
-        self.src[self.pos..]
-            .trim_start_matches(['$', '@'])
-            .starts_with('"')
-    }
-
     /// Scan any string literal form. Handles nested literals in interpolation holes.
     fn scan_string_literal(&mut self) {
+        self.scan_string_with_holes(|_| {});
+    }
+
+    fn scan_string_with_holes(&mut self, mut on_hole: impl FnMut(Interpolation)) {
         let start = self.pos;
         let mut dollars = 0usize;
         let mut verbatim = false;
@@ -739,8 +730,8 @@ impl<'a> Lexer<'a> {
             _ => {}
         }
         let quotes = self.quote_run();
-        if quotes >= 3 {
-            self.scan_raw_string(start, dollars, quotes);
+        if quotes >= 3 && !verbatim {
+            self.scan_raw_string(start, dollars, quotes, on_hole);
             return;
         }
         if self.peek_char() != Some('"') {
@@ -791,7 +782,7 @@ impl<'a> Lexer<'a> {
                         self.advance_to(self.pos + 2);
                     } else {
                         self.advance_char();
-                        self.scan_interpolation_hole(start, 1, false);
+                        on_hole(self.scan_interpolation_hole(start, 1));
                     }
                 }
                 '}' if interpolated => {
@@ -807,7 +798,13 @@ impl<'a> Lexer<'a> {
         self.consume_utf8_suffix();
     }
 
-    fn scan_raw_string(&mut self, start: usize, dollars: usize, quotes: usize) {
+    fn scan_raw_string(
+        &mut self,
+        start: usize,
+        dollars: usize,
+        quotes: usize,
+        mut on_hole: impl FnMut(Interpolation),
+    ) {
         // Opening delimiter.
         self.advance_to(self.pos + quotes);
         loop {
@@ -829,11 +826,9 @@ impl<'a> Lexer<'a> {
                 }
                 '{' if dollars > 0 => {
                     let run = self.brace_run('{');
-                    if run == dollars {
-                        self.advance_to(self.pos + run);
-                        self.scan_interpolation_hole(start, dollars, true);
-                    } else {
-                        self.advance_to(self.pos + run);
+                    self.advance_to(self.pos + run);
+                    if run >= dollars {
+                        on_hole(self.scan_interpolation_hole(start, dollars));
                     }
                 }
                 _ => self.advance_char(),
@@ -855,48 +850,65 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scan an interpolation hole. `self.pos` is just past the opening brace(s).
-    fn scan_interpolation_hole(&mut self, string_start: usize, dollars: usize, raw: bool) {
-        let start = self.pos;
+    fn scan_interpolation_hole(&mut self, string_start: usize, dollars: usize) -> Interpolation {
         self.hole_depth += 1;
-        self.scan_hole_content(string_start, dollars, raw);
+        let hole = self.scan_hole_content(string_start, dollars);
         self.hole_depth -= 1;
         if self.hole_depth == 0 {
             // An unterminated hole swallows the closing braces; its string has an error.
-            let end = self.pos.saturating_sub(dollars).max(start);
+            let start = hole.full.start + dollars;
+            let end = hole.full.end.saturating_sub(dollars).max(start);
             if self.src.is_char_boundary(end) {
                 self.holes.push(start..end);
             }
         }
+        hole
     }
 
-    fn scan_hole_content(&mut self, string_start: usize, dollars: usize, raw: bool) {
-        let mut depth = 1usize;
+    fn scan_hole_content(&mut self, string_start: usize, dollars: usize) -> Interpolation {
+        let start = self.pos;
+        let mut braces = 0usize;
+        let mut parens = 0usize;
+        let mut format_start = None;
         while let Some(ch) = self.peek_char() {
             match ch {
-                '"' => self.scan_string_literal(),
-                '$' | '@' if self.at_string_prefix() => self.scan_string_literal(),
+                '}' if braces == 0 => {
+                    let run = self.brace_run('}');
+                    self.advance_to(self.pos + run.min(dollars));
+                    if run >= dollars {
+                        return Interpolation {
+                            code: start..format_start.unwrap_or(self.pos - dollars),
+                            full: (start - dollars)..self.pos,
+                        };
+                    }
+                }
+                _ if format_start.is_some() => self.advance_char(),
+                '"' | '$' => self.scan_string_literal(),
+                '@' if self.starts_with("@\"") || self.starts_with("@$\"") => {
+                    self.scan_string_literal();
+                }
                 '\'' => self.scan_char(),
                 '/' if self.peek_byte(1) == Some(b'/') => self.scan_line_comment(),
                 '/' if self.peek_byte(1) == Some(b'*') => self.scan_block_comment(),
                 '{' => {
-                    let run = if raw { self.brace_run('{') } else { 1 };
-                    depth += 1;
-                    self.advance_to(self.pos + run);
+                    braces += 1;
+                    self.advance_char();
                 }
                 '}' => {
-                    let run = if raw { self.brace_run('}') } else { 1 };
-                    self.advance_to(self.pos + run);
-                    if raw && run == dollars {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return;
-                        }
-                    } else if !raw {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return;
-                        }
-                    }
+                    braces = braces.saturating_sub(1);
+                    self.advance_char();
+                }
+                '(' | '[' => {
+                    parens += 1;
+                    self.advance_char();
+                }
+                ')' | ']' => {
+                    parens = parens.saturating_sub(1);
+                    self.advance_char();
+                }
+                ':' if parens == 0 && braces == 0 => {
+                    format_start = Some(self.pos);
+                    self.advance_char();
                 }
                 _ => self.advance_char(),
             }
@@ -906,10 +918,14 @@ impl<'a> Lexer<'a> {
             offset: string_start,
             line: self.line,
         });
+        Interpolation {
+            code: start..self.pos,
+            full: (start - dollars)..self.pos,
+        }
     }
 
     fn consume_utf8_suffix(&mut self) {
-        if self.starts_with("u8") {
+        if self.starts_with("u8") || self.starts_with("U8") {
             self.advance_to(self.pos + 2);
         }
     }
@@ -929,6 +945,22 @@ impl<'a> Lexer<'a> {
 #[must_use]
 pub fn keyword(text: &str) -> bool {
     is_keyword(text)
+}
+
+/// The expression and optional alignment are C#; the format specifier after them is literal text.
+pub(crate) struct Interpolation {
+    pub code: Range<usize>,
+    pub full: Range<usize>,
+}
+
+pub(crate) fn interpolations(text: &str) -> Option<Vec<Interpolation>> {
+    if !(text.starts_with('$') || text.starts_with("@$")) {
+        return Some(Vec::new());
+    }
+    let mut holes = Vec::new();
+    let mut lexer = Lexer::new(text);
+    lexer.scan_string_with_holes(|hole| holes.push(hole));
+    (lexer.errors.is_empty() && lexer.pos == text.len()).then_some(holes)
 }
 
 #[cfg(test)]
@@ -985,6 +1017,22 @@ mod tests {
         let out = texts(src);
         assert!(out.contains(&r#"$"{(x ? "a" : "b")}""#), "{out:?}");
         assert!(lex(src).errors.is_empty(), "{:?}", lex(src).errors);
+    }
+
+    #[test]
+    fn interpolation_braces_and_nested_literals_leave_the_next_token_intact() {
+        for literal in [
+            r#"$$"""braces {{{"""nested"""}}} end""""#,
+            r#"$$"""value {{new { N = 42 }}} end""""#,
+            r#"$"{@"""quoted"" ""again"""}""#,
+            r#"$"{n:0\"units\"}""#,
+            r#""bytes"U8"#,
+        ] {
+            let source = format!("{literal};");
+            let lexed = lex(&source);
+            assert!(lexed.errors.is_empty(), "{literal}: {:?}", lexed.errors);
+            assert_eq!(texts(&source), [literal, ";"]);
+        }
     }
 
     #[test]
