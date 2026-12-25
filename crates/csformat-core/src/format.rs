@@ -308,7 +308,8 @@ impl Layout {
                     }
                     _ => false,
                 };
-                brace_inline[open] = single_line && eligible;
+                let expands = !in_hole && tokens[open + 1].is_trivia();
+                brace_inline[open] = single_line && eligible && !expands;
             }
         }
 
@@ -347,8 +348,7 @@ impl Layout {
                 BraceKind::AccessorList => {
                     let (bodyless, simple) =
                         accessor_list_flags(source, tokens, open, close, &brace_match);
-                    // A comment between the accessors expands the list.
-                    brace_inline[open] = range_has_no_trivia(tokens, open, close)
+                    brace_inline[open] = comments_stay_inline(source, tokens, open, close)
                         && (bodyless || simple)
                         && ((bodyless && place.abstract_accessorholder_on_single_line)
                             || (simple && place.simple_accessorholder_on_single_line));
@@ -835,6 +835,9 @@ fn token_kind_is_where_clause(tokens: &[Token], source: &str, i: usize) -> bool 
 /// Whether the block `open..close` holds at most one simple statement (an expression or a
 /// control transfer) on a single line: no comments, no directives and no nested blocks.
 fn block_is_simple(source: &str, tokens: &[Token], open: usize, close: usize) -> bool {
+    if tokens[open + 1].is_trivia() {
+        return false;
+    }
     let simple = match tokens[open + 1].ast.stmt_start {
         // `Other` is an empty statement or a local function.
         StmtKind::Other => tokens[open + 1].text(source) == ";",
@@ -847,7 +850,7 @@ fn block_is_simple(source: &str, tokens: &[Token], open: usize, close: usize) ->
     let mut statements = 0usize;
     let mut depth = 0i32;
     for token in &tokens[open + 1..close] {
-        if token.kind.is_comment() || token.kind == TokenKind::Directive {
+        if token.is_trivia() && !is_inline_comment(source, token) {
             return false;
         }
         if token.start > tokens[open + 1].start && token.gap.newlines > 0 {
@@ -877,6 +880,21 @@ fn prev_code_is(tokens: &[Token], source: &str, i: usize, word: &str) -> bool {
 }
 
 /// Whether `open..close` holds no comments or directives.
+fn is_inline_comment(source: &str, token: &Token) -> bool {
+    token.kind == TokenKind::BlockComment
+        && token.gap.newlines == 0
+        && !token.text(source).contains('\n')
+}
+
+/// Whether the comments in the braces `open..close` let them stay on one line: `ReSharper`
+/// expands braces that start with a comment.
+fn comments_stay_inline(source: &str, tokens: &[Token], open: usize, close: usize) -> bool {
+    !tokens[open + 1].is_trivia()
+        && tokens[open + 1..close]
+            .iter()
+            .all(|token| !token.is_trivia() || is_inline_comment(source, token))
+}
+
 fn range_has_no_trivia(tokens: &[Token], open: usize, close: usize) -> bool {
     tokens[open + 1..close]
         .iter()
@@ -3158,6 +3176,9 @@ impl<'a> Emitter<'a> {
         if let Some(wrap) = self.operator_break(i) {
             return wrap;
         }
+        if self.lone_operand_break(i) {
+            return true;
+        }
         // ReSharper does not break right after a lambda arrow.
         if i > 0 && self.tokens[i - 1].text(self.src) == "=>" {
             return false;
@@ -3196,16 +3217,23 @@ impl<'a> Emitter<'a> {
         {
             // A call moves down together with its arguments.
             let space = usize::from(self.should_space(i));
-            return self.line_len + space + self.span_width_first_line(i, end) > limit;
+            let semicolon = self
+                .tokens
+                .get(end)
+                .is_some_and(|token| token.text(self.src) == ";");
+            let width = self.span_width_first_line(i, end) + usize::from(semicolon);
+            return self.line_len + space + width > limit;
         }
 
+        // A dotted name fills the line; everything else is measured with the names in it.
+        let dotted_name = self.layout.expressions.plain_dot[i];
         let mut width = usize::from(self.should_space(i));
         let mut j = i;
         while j < self.tokens.len() {
             let current = &self.tokens[j];
             if j > i {
                 if (self.layout.wrap_candidate[j]
-                    && !self.layout.expressions.plain_dot[j]
+                    && (dotted_name || !self.layout.expressions.plain_dot[j])
                     && !self.inside_initializer_element(j))
                     || self.newlines_before(j) > 0
                 {
@@ -3228,6 +3256,39 @@ impl<'a> Emitter<'a> {
             j += 1;
         }
         self.line_len + width > limit
+    }
+
+    /// Whether the first argument of a call, a single token too long for the line, moves
+    /// below the `(`.
+    fn lone_operand_break(&self, i: usize) -> bool {
+        let Some(limit) = self.wrap_limit() else {
+            return false;
+        };
+        let token = &self.tokens[i];
+        if i == 0
+            || i + 1 >= self.tokens.len()
+            || self.tokens[i - 1].text(self.src) != "("
+            || self.tokens[i - 1].ast.paren != ParenKind::ArgumentList
+            || !matches!(token.kind, TokenKind::String | TokenKind::Ident)
+            || token.text(self.src).contains('\n')
+            || self.layout.inside_inline[i]
+        {
+            return false;
+        }
+        let next = self.tokens[i + 1].text(self.src);
+        if !matches!(next, "," | ")") {
+            return false;
+        }
+        let width = self.line_len + self.span_width(i, i + 2);
+        // A `;` alone is no reason to move an argument that would not start further left.
+        let below = usize::try_from(self.cur_line_column + self.wrap_columns()).unwrap_or(0);
+        let semicolon = next == ")"
+            && below < self.line_len
+            && self
+                .tokens
+                .get(i + 2)
+                .is_some_and(|token| token.text(self.src) == ";");
+        width + usize::from(semicolon) > limit
     }
 
     /// End of the call `.Name(…)` that starts at the dot `i`, when its arguments fit on the
@@ -3385,9 +3446,9 @@ impl<'a> Emitter<'a> {
             let end = self.value_end(i);
             let atomic = end == i + 1;
             return (atomic
-                && token.kind == TokenKind::String
+                && matches!(token.kind, TokenKind::String | TokenKind::Ident)
                 && !text.contains('\n')
-                && self.line_len + space + self.span_width(i, end) > limit)
+                && self.line_len + space + self.span_width(i, end) + 1 > limit)
                 .then_some(true);
         }
         let arm = prev_text == "=>" && brace == BraceKind::SwitchExpression;
@@ -3407,12 +3468,12 @@ impl<'a> Emitter<'a> {
             if !self.stays_on_one_line(i, end) {
                 return arm.then_some(false);
             }
-            // Unlike a `;`, the comma behind a switch arm counts.
-            let comma = self
+            // The separator stays on the line of the value.
+            let separator = self
                 .tokens
                 .get(end)
-                .is_some_and(|token| token.text(self.src) == ",");
-            let width = self.span_width(i, end) + usize::from(comma);
+                .is_some_and(|token| matches!(token.text(self.src), "," | ";"));
+            let width = self.span_width(i, end) + usize::from(separator);
             if self.line_len + space + width <= limit {
                 return Some(false);
             }
@@ -3423,7 +3484,7 @@ impl<'a> Emitter<'a> {
                 self.breaks_inside(i, end)
             } else {
                 (i + 1..end).any(|j| {
-                    (self.layout.wrap_candidate[j] && !self.layout.expressions.plain_dot[j])
+                    self.layout.wrap_candidate[j]
                         || matches!(self.tokens[j].text(self.src), "(" | "[" | "{" | "?")
                 })
             };
@@ -5136,6 +5197,45 @@ impl<'a> Emitter<'a> {
             return 0;
         }
 
+        // One-line accessor lists drop the author's breaks behind comments, too.
+        if in_inline
+            && prev.kind == TokenKind::BlockComment
+            && self.layout.enclosing_open[i] != usize::MAX
+            && self.tokens[self.layout.enclosing_open[i]].ast.brace == BraceKind::AccessorList
+        {
+            return 0;
+        }
+        // A comment behind an accessor, an enum member or a statement ends the line; one at
+        // the start of an initializer, pattern or switch expression does not.
+        if prev.kind == TokenKind::BlockComment && gap == 0 && !in_inline && i >= 2 {
+            let open = self.layout.enclosing_open[i];
+            let braces = if open == usize::MAX {
+                BraceKind::None
+            } else {
+                self.tokens[open].ast.brace
+            };
+            let before = self.tokens[i - 2].text(self.src);
+            let ends_line = match braces {
+                BraceKind::AccessorList => matches!(before, ";" | "}"),
+                BraceKind::EnumBody => before == ",",
+                _ => {
+                    token.ast.stmt_start != StmtKind::None
+                        && self.tokens[i - 2].ast.stmt_end != StmtKind::None
+                }
+            };
+            if ends_line && !token.is_trivia() && ct != "}" {
+                return 1;
+            }
+            if before == "{"
+                && matches!(
+                    braces,
+                    BraceKind::Initializer | BraceKind::Pattern | BraceKind::SwitchExpression
+                )
+                && ct != "}"
+            {
+                return 0;
+            }
+        }
         // A block comment that starts a line keeps the following code on a new line.
         if prev.kind == TokenKind::BlockComment && gap == 0 && prev.gap.newlines > 0 {
             return 1;
@@ -5975,7 +6075,10 @@ fn space_between(
             let before = if i >= 2 { tokens[i - 2].text(src) } else { "" };
             // A comment at statement position is separated from the statement; elsewhere
             // the author's spacing is kept (`for ( /**/; …)`).
-            if ct == "{" || matches!(before, ";" | "}" | ":") {
+            if ct == "{"
+                || cur.ast.stmt_start != StmtKind::None
+                || matches!(before, ";" | "}" | ":")
+            {
                 return true;
             }
             return cur.gap.spaces > 0 || cur.gap.tabs > 0;
