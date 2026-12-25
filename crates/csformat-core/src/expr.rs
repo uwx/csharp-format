@@ -125,6 +125,7 @@ struct Reader<'a> {
     break_before_ternary: bool,
     /// Chopped binary expressions start their lines with the operator.
     operators_lead: bool,
+    with_ends: &'a [Option<usize>],
     tokens: &'a [Token],
     levels: Vec<Level>,
     frames: Vec<ExprFrame>,
@@ -489,6 +490,22 @@ impl Reader<'_> {
         let prefix = matches!(text, "await" | "throw" | "not")
             || token.ast.operator == OperatorKind::UnaryPrefix;
         let newline = token.gap.newlines > 0;
+        if text == "with"
+            && let Some(end) = self.with_ends[i]
+            && let Some(start) = self.top().operand
+        {
+            // The target spans lines: it is a chain of its own inside the `with` expression.
+            self.finish_operand(i);
+            self.top().operand = Some(start);
+            self.frames.push(ExprFrame {
+                start,
+                end,
+                kind: FrameKind::Chain,
+                broken: true,
+                anchor: BinaryAnchor::Start,
+            });
+            return;
+        }
         let expr = self.top();
         expr.start.get_or_insert(i);
         if !prefix {
@@ -651,6 +668,7 @@ impl Reader<'_> {
 
 /// Recover the expression structure of `tokens`.
 ///
+/// `with_ends` holds, for each `with` whose target spans lines, the end of its expression.
 /// `is_binary` tells whether a token can be a binary operator; `generic_open` and
 /// `generic_close` mark type argument lists, which are read as part of a name.
 pub(crate) fn read(
@@ -658,6 +676,7 @@ pub(crate) fn read(
     tokens: &[Token],
     break_before_ternary: bool,
     operators_lead: bool,
+    with_ends: &[Option<usize>],
     generic_open: &[bool],
     generic_close: &[bool],
     is_binary: impl Fn(usize) -> bool,
@@ -667,6 +686,7 @@ pub(crate) fn read(
         source,
         break_before_ternary,
         operators_lead,
+        with_ends,
         tokens,
         levels: Vec::new(),
         frames: Vec::new(),

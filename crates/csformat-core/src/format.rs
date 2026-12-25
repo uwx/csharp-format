@@ -14,8 +14,9 @@ use crate::expr::{self, BinaryAnchor, Expressions, FrameKind};
 use crate::interpolation::{format_holes, lay_out_holes};
 use crate::lexer::{Token, TokenKind, lex};
 use crate::syntax::{
-    AngleKind, AttributePlacement, BraceKind, BraceOwner, BracketKind, ColonKind, CommaKind,
-    DeclKind, OperatorKind, ParenKind, SemicolonKind, StmtKind, Syntax, flags, should_separate,
+    AngleKind, AstInfo, AttributePlacement, BraceKind, BraceOwner, BracketKind, ColonKind,
+    CommaKind, DeclKind, OperatorKind, ParenKind, SemicolonKind, StmtKind, Syntax, flags,
+    should_separate,
 };
 
 /// Placeholder for a line break inserted by the emitter.
@@ -286,7 +287,8 @@ impl Layout {
                     BraceKind::Initializer => {
                         open == 0
                             || tokens[open - 1].text(source) != "with"
-                            || tokens[open - 1].gap.newlines == 0
+                            || (tokens[open - 1].gap.newlines == 0
+                                && tokens[open].gap.newlines == 0)
                     }
                     // A kept switch-expression arrangement may stay on one line; otherwise
                     // the arms are always expanded.
@@ -550,6 +552,41 @@ impl Layout {
             }
         }
 
+        // A `with` expression whose target spans lines expands its braces and is indented like
+        // a broken call chain, unless the target is parenthesized.
+        let mut with_ends = vec![None; n];
+        for with in 1..n.saturating_sub(1) {
+            let open = with + 1;
+            if in_hole
+                || tokens[with].text(source) != "with"
+                || tokens[open].ast.brace != BraceKind::Initializer
+                || brace_match[open] == usize::MAX
+            {
+                continue;
+            }
+            let start = with_target(source, tokens, &match_close, with);
+            let mut spans_lines = false;
+            let mut j = start;
+            while j < with && !spans_lines {
+                let braces = tokens[j].text(source) == "{";
+                spans_lines = (j > start && tokens[j].gap.newlines > 0 && !collapsed[j])
+                    || (braces && !brace_inline[j])
+                    || tokens[j].text(source).contains('\n');
+                j = if braces && brace_inline[j] && brace_match[j] != usize::MAX {
+                    brace_match[j] + 1
+                } else {
+                    j + 1
+                };
+            }
+            if spans_lines {
+                brace_inline[open] = false;
+                let grouped = tokens[start].text(source) == "(" && match_close[start] + 1 == with;
+                if !grouped {
+                    with_ends[with] = Some(brace_match[open] + 1);
+                }
+            }
+        }
+
         let mut inline_depth = 0usize;
         for (i, token) in tokens.iter().enumerate() {
             let text = token.text(source);
@@ -611,6 +648,7 @@ impl Layout {
             options.wrap.enabled
                 && options.wrap.before_binary_opsign
                 && options.wrap.chained_binary_expressions == WrapStyle::ChopIfLong,
+            &with_ends,
             &generic_open,
             &generic_close,
             |i| {
@@ -1036,6 +1074,39 @@ fn lambda_fits(
         }
         _ => false,
     }
+}
+
+fn is_parameter_list(ast: &AstInfo) -> bool {
+    ast.lambda_parameter_list
+        || matches!(
+            ast.paren,
+            ParenKind::ParameterList
+                | ParenKind::BracketedParameterList
+                | ParenKind::PrimaryConstructorParameterList
+        )
+}
+
+/// First token of the expression that the `with` at index `with` copies.
+fn with_target(source: &str, tokens: &[Token], match_close: &[usize], with: usize) -> usize {
+    let mut start = with;
+    let mut angles = 0usize;
+    while start > 0 {
+        let before = start - 1;
+        let text = tokens[before].text(source);
+        match text {
+            ")" | "]" | "}" if match_close[before] != usize::MAX => {
+                start = match_close[before];
+                continue;
+            }
+            ">" | ">>" | ">>>" => angles += text.len(),
+            "<" if angles > 0 => angles -= 1,
+            "." | "?." | "::" | "!" | "new" | "this" | "base" | "with" => {}
+            _ if angles > 0 || tokens[before].kind == TokenKind::Ident => {}
+            _ => break,
+        }
+        start = before;
+    }
+    start
 }
 
 /// Whether the first code token before `i` is `word`.
@@ -1985,7 +2056,7 @@ impl<'a> Emitter<'a> {
                 && self.opens_in_lambda_body(i, base);
             let nested = self.closes_below_outer(i);
             self.seq += 1;
-            let list = self.separators_broken(i);
+            let list = self.separators_broken(i) || self.parameters_expanded(i);
             self.paren_stack.push(ParenFrame {
                 indent: base
                     + if lambda_body_call || nested || self.heads_broken_lambda(i) {
@@ -2037,6 +2108,46 @@ impl<'a> Emitter<'a> {
                             .next_code(j)
                             .is_some_and(|next| self.tokens[next].gap.newlines > 0))
             })
+    }
+
+    /// Whether the parameter list opened at `open` has an attribute section that spans lines.
+    /// Its parameter moves below it.
+    fn parameters_expanded(&self, open: usize) -> bool {
+        let close = self.layout.match_close[open];
+        close != usize::MAX
+            && is_parameter_list(&self.tokens[open].ast)
+            && (open + 1..close).any(|j| {
+                self.layout.enclosing_open[j] == open
+                    && self.tokens[j].ast.bracket == BracketKind::Attribute
+                    && self.tokens[j].text(self.src) == "["
+                    && self.layout.match_close[j] != usize::MAX
+                    && self.attribute_section_multiline(self.layout.match_close[j])
+            })
+    }
+
+    /// Whether the `]` at `close` ends an attribute section of a parameter, and if so whether
+    /// any section of that parameter spans lines.
+    fn parameter_sections(&self, close: usize) -> Option<bool> {
+        let open = self.layout.match_close[close];
+        if self.tokens[close].ast.bracket != BracketKind::Attribute || open == usize::MAX {
+            return None;
+        }
+        let list = self.layout.enclosing_open[open];
+        if list == usize::MAX || !is_parameter_list(&self.tokens[list].ast) {
+            return None;
+        }
+        let mut section = self.attribute_run_start(close);
+        while self.tokens[section].text(self.src) == "["
+            && self.tokens[section].ast.bracket == BracketKind::Attribute
+            && self.layout.match_close[section] != usize::MAX
+        {
+            let end = self.layout.match_close[section];
+            if self.attribute_section_multiline(end) {
+                return Some(true);
+            }
+            section = self.next_code(end)?;
+        }
+        Some(false)
     }
 
     /// Whether the closer of the delimiter at `open` sits on a line of its own.
@@ -4253,6 +4364,13 @@ impl<'a> Emitter<'a> {
 
     /// Column of the braces at `i` that belong to an argument of the call opened at `open`.
     fn argument_block_indent(&self, i: usize, open: usize, paren: &ParenFrame) -> i32 {
+        // The braces of an argument that is a broken chain itself belong to that chain.
+        if self
+            .open_frame(FrameKind::Chain)
+            .is_some_and(|frame| frame.broken && frame.level == open)
+        {
+            return self.effective_indent(i);
+        }
         if self.list_has_break(open) || self.overflows_behind(i, open, paren) {
             return paren.indent + self.wrap_columns();
         }
@@ -4261,9 +4379,6 @@ impl<'a> Emitter<'a> {
         let mut operand = false;
         for frame in self.open_frames.iter().rev() {
             match frame.kind {
-                FrameKind::Chain if frame.broken && frame.level == open => {
-                    return self.effective_indent(i);
-                }
                 _ if frame.line != self.line => break,
                 FrameKind::Chain | FrameKind::Binary if frame.broken => return paren.indent,
                 FrameKind::Header | FrameKind::List => return paren.indent,
@@ -4501,8 +4616,18 @@ impl<'a> Emitter<'a> {
             WrapStyle::ChopAlways => true,
             WrapStyle::ChopIfLong => multiline || too_long || multiline_argument || broken_header,
         };
+        // Primary constructors are chopped around an expanded attribute in every style.
+        let primary = self.tokens[open].ast.paren == ParenKind::PrimaryConstructorParameterList;
+        let expanded = (primary || spec.style == WrapStyle::ChopIfLong)
+            && !self.tokens[open].ast.lambda_parameter_list
+            && self.parameters_expanded(open);
+        if primary && expanded {
+            self.group_chop[open] = Some(true);
+            self.group_open_break[open] = true;
+            return;
+        }
         // A comment next to a single argument keeps it on the line of the `(`.
-        let chop = chop && (has_separator || !self.holds_comment(open, close));
+        let chop = expanded || chop && (has_separator || !self.holds_comment(open, close));
         self.group_chop[open] = Some(chop);
         if let Some(max) = spec.max_on_line {
             // ReSharper only applies the element limit of an initializer, pattern or switch
@@ -5770,6 +5895,20 @@ impl<'a> Emitter<'a> {
             return gap.max(1).min(cap);
         }
 
+        // A section that spans lines gives every section and the parameter a line of its own;
+        // short ones stay in front of the parameter.
+        if pt == "]"
+            && !token.is_trivia()
+            && let Some(expanded) = self.parameter_sections(i - 1)
+        {
+            if expanded {
+                return 1;
+            }
+            if ct != "[" && !self.attribute_list_long(self.attribute_run_start(i - 1)) {
+                return 0;
+            }
+        }
+
         // A long attribute list moves the parameter it belongs to below it.
         if pt == "]"
             && prev.ast.bracket == BracketKind::Attribute
@@ -6029,8 +6168,8 @@ impl<'a> Emitter<'a> {
             if matches!(ct, ";" | "," | ")" | "]" | "!" | "=") {
                 return 0;
             }
-            // A member access keeps the author's break, but no blank line.
-            if matches!(ct, "." | "?.") {
+            // What goes on with the expression keeps the author's break, but no blank line.
+            if matches!(ct, "." | "?." | "with") || self.layout.expressions.binary_operator[i] {
                 return gap.min(1);
             }
             if token.kind.is_comment() {
