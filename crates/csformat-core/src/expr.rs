@@ -25,6 +25,8 @@ pub(crate) enum FrameKind {
     Tuple,
     /// The parenthesised header of a statement.
     Header,
+    /// The arguments of a call that are broken at a comma. Opened by the emitter.
+    List,
 }
 
 /// Token range `start..end` of one expression.
@@ -36,6 +38,21 @@ pub(crate) struct ExprFrame {
     /// Broken at one of its own break points: a chain before a dot, a conditional before
     /// its `?`, a tuple after a comma, a binary expression next to an operator.
     pub broken: bool,
+    pub anchor: BinaryAnchor,
+}
+
+/// What the lines of a broken binary expression align with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BinaryAnchor {
+    /// Its first operand.
+    Start,
+    /// Its first operator, when only the next one starts a line.
+    Operator(usize),
+    /// The chain it is an operand of when that is broken too, else nothing: it is indented
+    /// from the expression around it.
+    Outer,
+    /// The chain it is an operand of, whether that is broken or not.
+    Enclosing,
 }
 
 /// Expression structure of a token stream.
@@ -106,6 +123,8 @@ struct Level {
 struct Reader<'a> {
     source: &'a str,
     break_before_ternary: bool,
+    /// Chopped binary expressions start their lines with the operator.
+    operators_lead: bool,
     tokens: &'a [Token],
     levels: Vec<Level>,
     frames: Vec<ExprFrame>,
@@ -115,7 +134,7 @@ struct Reader<'a> {
 
 /// Precedence class of a binary operator, tightest first. Operators of one class form a
 /// single chain.
-pub(crate) fn precedence(operator: &str) -> u8 {
+fn precedence(operator: &str) -> u8 {
     match operator {
         "*" | "/" | "%" => 1,
         "+" | "-" => 2,
@@ -219,6 +238,7 @@ impl Reader<'_> {
                 end,
                 kind: FrameKind::Chain,
                 broken,
+                anchor: BinaryAnchor::Start,
             });
         }
     }
@@ -270,6 +290,7 @@ impl Reader<'_> {
                 end,
                 kind: FrameKind::Pattern,
                 broken: false,
+                anchor: BinaryAnchor::Start,
             });
         }
         for (index, &(operator, class)) in operators.iter().enumerate() {
@@ -291,26 +312,94 @@ impl Reader<'_> {
                 .map_or(end, |&(other, _)| other);
             self.out.binary_operator[operator] = true;
             self.out.binary_chain[operator] = (from, to);
-            self.out.multiline_binary[operator] = self.spans_lines(from, to);
         }
-        if operators
-            .iter()
-            .any(|&(operator, _)| self.out.binary_operator[operator])
-        {
+        // Every chain of equally binding operators is laid out on its own.
+        let mut chains: Vec<(usize, usize)> = Vec::new();
+        for &(operator, _) in &operators {
+            let chain = self.out.binary_chain[operator];
+            if !self.out.binary_operator[operator] || chains.contains(&chain) {
+                continue;
+            }
+            chains.push(chain);
+            let members: Vec<usize> = operators
+                .iter()
+                .map(|&(member, _)| member)
+                .filter(|&member| {
+                    self.out.binary_operator[member] && self.out.binary_chain[member] == chain
+                })
+                .collect();
+            let multiline = self.stays_multiline(chain.0, chain.1);
+            for &member in &members {
+                self.out.multiline_binary[member] = multiline;
+            }
+            let (broken, anchor) = self.binary_anchor(&members, chain == (start, end));
             self.frames.push(ExprFrame {
-                start,
-                end,
+                start: chain.0,
+                end: chain.1,
                 kind: FrameKind::Binary,
-                broken: operators.iter().any(|&(operator, _)| {
-                    (start..end).contains(&operator)
-                        && (self.tokens[operator].gap.newlines > 0
-                            || self
-                                .tokens
-                                .get(operator + 1)
-                                .is_some_and(|next| next.gap.newlines > 0))
-                }),
+                broken,
+                anchor,
             });
         }
+    }
+
+    /// Whether the line break in front of `i` is removed because operators start lines.
+    fn joins_operand(&self, i: usize) -> bool {
+        self.operators_lead
+            && i > 0
+            && self.out.binary_operator[i - 1]
+            && !self.tokens[i].is_trivia()
+    }
+
+    /// Whether `start..end` spans lines once misplaced breaks behind operators are gone.
+    fn stays_multiline(&self, start: usize, end: usize) -> bool {
+        self.spans_lines(start, end)
+            && (start..end).any(|i| {
+                (i > start && self.tokens[i].gap.newlines > 0 && !self.joins_operand(i))
+                    || self.text(i).contains('\n')
+            })
+    }
+
+    /// Whether the chain with these operators is broken next to one of them, and what its
+    /// lines align with. `whole` tells whether it is the whole expression.
+    fn binary_anchor(&self, operators: &[usize], whole: bool) -> (bool, BinaryAnchor) {
+        let newline = |i: usize| {
+            self.tokens
+                .get(i)
+                .is_some_and(|token| token.gap.newlines > 0)
+        };
+        let Some(index) = operators.iter().position(|&operator| {
+            newline(operator) || (newline(operator + 1) && !self.joins_operand(operator + 1))
+        }) else {
+            return (false, BinaryAnchor::Start);
+        };
+        let broken = operators[index];
+        if !newline(broken) {
+            let anchor = if whole {
+                BinaryAnchor::Start
+            } else {
+                BinaryAnchor::Enclosing
+            };
+            return (true, anchor);
+        }
+        // Runs of one operator nest to the left; a different one starts over.
+        let run = operators[..index]
+            .iter()
+            .rev()
+            .take_while(|&&operator| self.text(operator) == self.text(broken))
+            .count();
+        // `??` nests to the right instead, so a later one is an operand of its own.
+        let coalescing = self.text(broken) == "??";
+        let anchor = if coalescing && index > 0 {
+            BinaryAnchor::Outer
+        } else if run == 1 {
+            BinaryAnchor::Operator(operators[index - 1])
+        } else if whole {
+            BinaryAnchor::Start
+        } else {
+            BinaryAnchor::Outer
+        };
+        (true, anchor)
     }
 
     /// End the expressions of the current level above the first `keep` before token `end`.
@@ -436,6 +525,7 @@ impl Reader<'_> {
                 end: i,
                 kind: FrameKind::Tuple,
                 broken: level.broken,
+                anchor: BinaryAnchor::Start,
             });
         }
         let header = is_statement_header(self.source, self.tokens, level.open);
@@ -446,6 +536,7 @@ impl Reader<'_> {
                 end: i,
                 kind: FrameKind::Header,
                 broken: false,
+                anchor: BinaryAnchor::Start,
             });
         }
         // Most closers belong to an operand of the enclosing expression; statement headers,
@@ -527,6 +618,7 @@ impl Reader<'_> {
                 end: conditional.end,
                 kind: FrameKind::Conditional,
                 broken: chop,
+                anchor: BinaryAnchor::Start,
             });
             let ladder = conditional.ladder_parent.is_some() || conditional.ladder_child.is_some();
             for token in [conditional.question, conditional.colon] {
@@ -565,6 +657,7 @@ pub(crate) fn read(
     source: &str,
     tokens: &[Token],
     break_before_ternary: bool,
+    operators_lead: bool,
     generic_open: &[bool],
     generic_close: &[bool],
     is_binary: impl Fn(usize) -> bool,
@@ -573,6 +666,7 @@ pub(crate) fn read(
     let mut reader = Reader {
         source,
         break_before_ternary,
+        operators_lead,
         tokens,
         levels: Vec::new(),
         frames: Vec::new(),
@@ -646,6 +740,7 @@ pub(crate) fn read(
                 FrameKind::Binary => 3,
                 FrameKind::Chain => 4,
                 FrameKind::Tuple => 5,
+                FrameKind::List => 6,
             },
         )
     });

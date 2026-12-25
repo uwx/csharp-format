@@ -764,7 +764,7 @@ impl Syntax {
             AttributePlacement::None
         } else if matches!(
             nearest_decl,
-            "field_declaration" | "event_field_declaration"
+            "field_declaration" | "event_field_declaration" | "enum_member_declaration"
         ) {
             AttributePlacement::SameLine
         } else if matches!(
@@ -1297,6 +1297,7 @@ fn is_member_declaration(kind: &str) -> bool {
             | "file_scoped_namespace_declaration"
             | "local_function_statement"
             | "global_statement"
+            | "enum_member_declaration"
     )
 }
 

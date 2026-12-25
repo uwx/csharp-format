@@ -13,7 +13,6 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::config::FormatOptions;
-use crate::expr::precedence;
 use crate::format::{indent_columns, lay_out_expression, spaced_tokens, split_margin};
 use crate::lexer::{LexError, Lexed, Token, TokenKind, lex};
 
@@ -311,23 +310,11 @@ fn push_hole(out: &mut Output, content: &str, parts: &Hole, tokens: &[Token]) {
             continue;
         }
         let code = &content[tokens[first].start..tokens[last - 1].end];
-        let operators = Operators::read(content, &tokens[first..last]);
         let laid_out = if breaks(first) {
             out.break_line(indent);
-            // `ReSharper` aligns operands two columns past the first line of a block.
-            let column = if operators.logical {
-                indent
-            } else {
-                indent + 2
-            };
-            lay_out_expression(code, indent, column, out.options)
+            lay_out_expression(code, indent, indent, out.options)
         } else {
-            let column = if operators.aligned {
-                out.column
-            } else {
-                statement + unit
-            };
-            lay_out_expression(code, statement, column, out.options)
+            lay_out_expression(code, statement, out.column, out.options)
         };
         out.push(&laid_out, true);
         out.in_code &= !block;
@@ -343,46 +330,6 @@ fn push_hole(out: &mut Output, content: &str, parts: &Hole, tokens: &[Token]) {
         out.break_line(indent);
     }
     out.push(&content[parts.format.clone()], false);
-}
-
-/// The binary operators of an expression outside of its delimiters.
-struct Operators {
-    /// Operands on lines of their own align with the first one. They do not when the line
-    /// break comes in front of an operator that binds tighter than one after it.
-    aligned: bool,
-    /// Has a `&&` or `||`.
-    logical: bool,
-}
-
-impl Operators {
-    fn read(content: &str, tokens: &[Token]) -> Self {
-        let mut depth = 0usize;
-        let mut broken = None;
-        let mut out = Self {
-            aligned: true,
-            logical: false,
-        };
-        for (i, token) in tokens.iter().enumerate() {
-            let text = token.text(content);
-            match text {
-                "(" | "[" | "?[" | "{" => depth += 1,
-                ")" | "]" | "}" => depth = depth.saturating_sub(1),
-                "*" | "/" | "%" | "+" | "-" | "<<" | ">>" | ">>>" | "==" | "!=" | "&" | "^"
-                | "|" | "&&" | "||" | "??"
-                    if depth == 0 && i > 0 =>
-                {
-                    out.logical |= matches!(text, "&&" | "||");
-                    match broken {
-                        None if token.gap.newlines > 0 => broken = Some(precedence(text)),
-                        Some(level) if precedence(text) > level => out.aligned = false,
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
-    }
 }
 
 #[cfg(test)]

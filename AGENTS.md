@@ -137,7 +137,10 @@ the original source with `changed = false`.
   `#if` stays at column 0; single-line `try`/`if`/`lock`/`using` blocks are
   expanded; initializers may stay inline; lambda, anonymous method and accessor
   bodies with one simple statement are joined onto one line when they fit.
-- Attribute placement: fields stay on the declaration line; properties,
+- Binary chains align with their first operator when it stays inline and the
+  second one starts a line, otherwise with their first operand.
+- Attribute placement: fields and enum members stay on the declaration line
+  unless an attribute section spans lines; properties,
   indexers and events only when the whole declaration is single-line; a doc
   comment forces them onto their own line; an attribute list of 39+ characters
   moves the member down (default limit 40).

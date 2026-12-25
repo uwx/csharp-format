@@ -1352,3 +1352,34 @@ fn switch_statements_expand_without_kept_arrangement() {
     assert_eq!(format(source, &options), expected);
     assert_eq!(format(expected, &options), expected);
 }
+
+#[test]
+fn chopped_operators_join_a_break_behind_them() {
+    let mut options = options();
+    options.wrap.chained_binary_expressions = WrapStyle::ChopIfLong;
+    options.wrap.before_binary_opsign = true;
+    let source = "class C
+{
+    void M()
+    {
+        var x = a && b ||
+            c;
+        var y = a || b && c
+            || d;
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        var x = a && b || c;
+        var y = a
+                || b && c
+                || d;
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
