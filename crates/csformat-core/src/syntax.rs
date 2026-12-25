@@ -522,6 +522,7 @@ impl Syntax {
         for token in tokens.iter_mut() {
             token.ast = self.annotate_token(&mut cursor, source, token);
         }
+        annotate_tuple_type_calls(source, tokens);
     }
 
     fn annotate_token(&self, cursor: &mut TreeCursor<'_>, source: &str, token: &Token) -> AstInfo {
@@ -860,6 +861,55 @@ fn brace_owner(parent: &str, grandparent: &str) -> BraceOwner {
         "property_pattern_clause" | "recursive_pattern" => BraceOwner::Pattern,
         "with_initializer" => BraceOwner::Initializer,
         _ => BraceOwner::Other,
+    }
+}
+
+/// `Run<(A, B)>(x)` has no other reading in C#, but tree-sitter takes it for comparisons with
+/// parenthesized operands. Mark its parentheses and commas as those of a call.
+fn annotate_tuple_type_calls(source: &str, tokens: &mut [Token]) {
+    let matching = |tokens: &[Token], open: usize| {
+        let mut depth = 0usize;
+        (open..tokens.len()).find(|&j| {
+            match tokens[j].text(source) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        })
+    };
+    for i in 1..tokens.len().saturating_sub(1) {
+        if tokens[i].text(source) != "<"
+            || tokens[i - 1].kind != TokenKind::Ident
+            || tokens[i + 1].text(source) != "("
+        {
+            continue;
+        }
+        let Some(tuple_end) = matching(tokens, i + 1) else {
+            continue;
+        };
+        let open = tuple_end + 2;
+        if open >= tokens.len()
+            || tokens[tuple_end + 1].text(source) != ">"
+            || tokens[open].text(source) != "("
+            || tokens[open].ast.paren == ParenKind::ArgumentList
+        {
+            continue;
+        }
+        let Some(close) = matching(tokens, open) else {
+            continue;
+        };
+        tokens[open].ast.paren = ParenKind::ArgumentList;
+        tokens[close].ast.paren = ParenKind::ArgumentList;
+        let mut depth = 0usize;
+        for token in &mut tokens[open + 1..close] {
+            match token.text(source) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "," if depth == 0 => token.ast.comma = CommaKind::ArgumentList,
+                _ => {}
+            }
+        }
     }
 }
 

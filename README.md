@@ -36,9 +36,9 @@ and C# 14 `extension` blocks.
 | --- | --- |
 | CSharpier + Roslyn corpora (1619 files, `.editorconfig` applied) | 1619/1619 pass — 0 lossless, 0 idempotency, 0 parse/lex regressions |
 | Same corpora with `--no-config` (built-in defaults) | 1619/1619 pass, identical counters |
-| ReSharper CLI "Reformat Code" comparison (38 fixtures) | 38/38 byte-identical |
-| NFM-World (1412 non-generated files), formatting the sources as authored | 1371 identical to ReSharper's output |
-| NFM-World, re-formatting ReSharper's own output | 1399 of 1412 files left untouched |
+| ReSharper CLI "Reformat Code" comparison (42 fixtures) | 42/42 byte-identical |
+| NFM-World (1412 non-generated files), formatting the sources as authored | 1388 identical to ReSharper's output |
+| NFM-World, re-formatting ReSharper's own output | 1402 of 1412 files left untouched |
 | `cargo test` | all unit, option and golden tests pass |
 
 ## Install

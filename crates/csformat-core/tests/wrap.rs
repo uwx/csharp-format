@@ -1383,3 +1383,64 @@ fn chopped_operators_join_a_break_behind_them() {
     assert_eq!(format(source, &options), expected);
     assert_eq!(format(expected, &options), expected);
 }
+
+#[test]
+fn overlong_calls_and_patterns_break_like_resharper() {
+    let mut options = options();
+    options.wrap.max_length = Some(130);
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.chained_binary_expressions = WrapStyle::ChopIfLong;
+    options.wrap.before_binary_opsign = true;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    options.wrap.before_arrow_with_expressions = true;
+    let source = "class C
+{
+    void M()
+    {
+        x = Foo.Bbbbbbbb.Where(zz => zz.Aaaaaaaa == Bbbbbbb.Ccccccc && !zz.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx);
+        x = Foo.Bbbbbbbb.Where(zz => zz.Aaaaaaaa == Bbbbbbb.Ccccccc && !zz.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx);
+        x = Foo.Bbbbbbbb.Where(zz => zz.Aaaaaaaa == Bbbbbbb.Ccccccc && !zz.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx);
+        mmmmmm.Shooow(\"Update required\", \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", _ => callbacks++);
+        mmmmmm.Shooow(\"Update required\", \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", _ => callbacks++);
+        x = aaaaaaaaaaaaaaaaaaaa.Bbbbbbbbbbbbbbb(1) is { Ccccccccccccc: true, Ddddddddddddddd: 12345, Eeeeeeeeeeeeeeeee: { Ffffffffffff: 1 } };
+        var a = await Task.Run<(A? B, C? D)>(() =>
+        {
+            a();
+            b();
+        }, ct);
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        x = Foo.Bbbbbbbb.Where(zz => zz.Aaaaaaaa == Bbbbbbb.Ccccccc && !zz.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx);
+        x = Foo.Bbbbbbbb.Where(zz => zz.Aaaaaaaa == Bbbbbbb.Ccccccc && !zz.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+        );
+        x = Foo.Bbbbbbbb.Where(zz
+            => zz.Aaaaaaaa == Bbbbbbb.Ccccccc && !zz.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+        );
+        mmmmmm.Shooow(\"Update required\", \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\", _ => callbacks++);
+        mmmmmm.Shooow(
+            \"Update required\",
+            \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",
+            _ => callbacks++
+        );
+        x = aaaaaaaaaaaaaaaaaaaa.Bbbbbbbbbbbbbbb(1) is
+            { Ccccccccccccc: true, Ddddddddddddddd: 12345, Eeeeeeeeeeeeeeeee: { Ffffffffffff: 1 } };
+        var a = await Task.Run<(A? B, C? D)>(
+            () =>
+            {
+                a();
+                b();
+            },
+            ct
+        );
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}

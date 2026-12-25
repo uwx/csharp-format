@@ -207,6 +207,8 @@ struct Layout {
     expressions: Expressions,
     /// Whether a space precedes each token; mirrors `space_between`, index 0 is `false`.
     space_before: Vec<bool>,
+    /// Whether the file has a `namespace X;`.
+    file_scoped_namespace: bool,
 }
 
 impl Layout {
@@ -530,7 +532,15 @@ impl Layout {
                 && !limited
                 && tokens[open].gap.newlines == 0
                 && tokens[open - 1].text(source) != "]"
-                && (creates_named || inside_lambda_argument(source, tokens, open))
+                && (creates_named
+                    || (inside_lambda_argument(source, tokens, open)
+                        && !(options.wrap.before_arrow_with_expressions
+                            && reflow_limit.is_some_and(|limit| {
+                                line_indentation(source, tokens[open].start)
+                                    + options.continuation_indent_size
+                                    + (tokens[close].end - tokens[open - 2].start)
+                                    <= limit
+                            }))))
                 && reflow_limit.is_some_and(|limit| {
                     let width = tokens[close].end - tokens[open].start + 1;
                     line_indentation(source, tokens[open].start)
@@ -764,6 +774,17 @@ impl Layout {
                 || before_linq;
         }
 
+        let file_scoped_namespace = tokens
+            .iter()
+            .position(|token| token.text(source) == "namespace")
+            .is_some_and(|start| {
+                tokens[start..]
+                    .iter()
+                    .map(|token| token.text(source))
+                    .find(|text| matches!(*text, "{" | ";"))
+                    == Some(";")
+            });
+
         let mut enclosing_open = vec![usize::MAX; n];
         let mut inside_generics = vec![false; n];
         let mut open_stack: Vec<usize> = Vec::new();
@@ -855,6 +876,7 @@ impl Layout {
         }
 
         let mut layout = Self {
+            file_scoped_namespace,
             expressions,
             brace_match,
             brace_inline,
@@ -2273,6 +2295,27 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Whether the conditional `start..end` is an argument on the line of its call, whose `)`
+    /// is on a line of its own, and its condition is broken at an `is`.
+    fn tests_broken_pattern(&self, start: usize, end: usize) -> bool {
+        let level = self.layout.enclosing_open[start];
+        level != usize::MAX
+            && self.tokens[level].ast.paren == ParenKind::ArgumentList
+            && self
+                .paren_stack
+                .last()
+                .is_some_and(|paren| paren.line == self.line)
+            && self.closes_below(level)
+            && (start + 1..end)
+                .take_while(|&j| self.layout.expressions.conditional[j].is_none())
+                .any(|j| {
+                    self.layout.enclosing_open[j] == level
+                        && self.tokens[j].gap.newlines > 0
+                        && (self.tokens[j].text(self.src) == "is"
+                            || matches!(self.tokens[j - 1].text(self.src), "is" | "not"))
+                })
+    }
+
     /// The one-line initializer of the `new` at `i`, if it is written below its type.
     fn initializer_below(&self, i: usize) -> Option<usize> {
         if self.tokens[i].text(self.src) != "new" {
@@ -2323,6 +2366,29 @@ impl<'a> Emitter<'a> {
                     && prev
                         .and_then(|colon| self.prev_code(colon))
                         .is_some_and(|name| self.line_start == Some(name)));
+            let base = self.effective_indent(i);
+            if frame.kind == FrameKind::Conditional
+                && frame.broken
+                && !starts_line
+                && self.tests_broken_pattern(frame.start, frame.end)
+            {
+                // ReSharper indents such a conditional past the `)` that closes below it.
+                self.open_frames.push(OpenFrame {
+                    start: frame.start,
+                    end: frame.end,
+                    level: self.layout.enclosing_open[i],
+                    kind: FrameKind::List,
+                    anchor: BinaryAnchor::Start,
+                    broken: true,
+                    starts_line: false,
+                    rung: false,
+                    flush: false,
+                    base,
+                    operands: base,
+                    column: i32::try_from(self.line_len).unwrap_or(i32::MAX),
+                    line: self.line,
+                });
+            }
             let base = self.effective_indent(i);
             let mut open = OpenFrame {
                 start: frame.start,
@@ -2714,6 +2780,20 @@ impl<'a> Emitter<'a> {
             && token.gap.spaces == 0
         {
             return 0;
+        }
+        if newlines > 0
+            && token.kind.is_comment()
+            && let Some(next) = self.next_code(i)
+            && self.tokens[next].text(self.src) == ":"
+            && matches!(
+                self.layout.expressions.conditional[next],
+                Some((_, _, true))
+            )
+            && let Some(frame) = self.open_frame(FrameKind::Conditional)
+            && !frame.broken
+        {
+            // A comment in front of the `:` of a ladder belongs to the rung above it.
+            return self.conditional_indent(frame) + self.wrap_columns();
         }
         if newlines > 0 {
             // A closing delimiter on its own line aligns with the line that opened it.
@@ -3111,6 +3191,18 @@ impl<'a> Emitter<'a> {
         Some(base + self.wrap_columns())
     }
 
+    /// Whether the line being continued is an operand of `frame` that starts with a `(`.
+    fn pattern_flush(&self, frame: &OpenFrame) -> bool {
+        self.line_start.is_some_and(|start| {
+            start > frame.start
+                && self.layout.expressions.binary_operator[start]
+                && self
+                    .tokens
+                    .get(start + 1)
+                    .is_some_and(|operand| operand.text(self.src) == "(")
+        })
+    }
+
     /// Column of an `is`, `and` or `or` that starts a line.
     fn pattern_indent(&self) -> Option<i32> {
         let mut frames = self.open_frames.iter().rev().peekable();
@@ -3119,6 +3211,8 @@ impl<'a> Emitter<'a> {
                 FrameKind::Binary if !frame.broken => {
                     return Some(frame.base + self.wrap_columns());
                 }
+                // An operand that starts with a parenthesis keeps its pattern flush.
+                FrameKind::Binary if self.pattern_flush(frame) => return Some(frame.column),
                 FrameKind::Binary => return Some(frame.column + self.wrap_columns()),
                 FrameKind::Pattern => {
                     let header = frames.peek().filter(|outer| {
@@ -3600,6 +3694,9 @@ impl<'a> Emitter<'a> {
         if let Some(wrap) = self.rpar_break(i) {
             return wrap;
         }
+        if let Some(wrap) = self.pattern_break(i) {
+            return wrap;
+        }
         // Outer break points are preferred over the ones inside the value they introduce.
         if let Some(wrap) = self.value_break(i) {
             return wrap;
@@ -3643,6 +3740,7 @@ impl<'a> Emitter<'a> {
             .last()
             .is_some_and(|frame| frame.kind == BraceKind::SwitchExpression)
             && !self.tokens[i].ast.pattern_operator
+            && !self.list_element(i)
         {
             return false;
         }
@@ -3674,6 +3772,9 @@ impl<'a> Emitter<'a> {
         while j < self.tokens.len() {
             let current = &self.tokens[j];
             if j > i {
+                if self.hangs(j) || self.pattern_end(j).is_some() {
+                    break;
+                }
                 if (self.layout.wrap_candidate[j]
                     && (dotted_name || !self.layout.expressions.plain_dot[j])
                     && !self.inside_initializer_element(j))
@@ -3753,7 +3854,7 @@ impl<'a> Emitter<'a> {
         let column = self
             .open_frame(FrameKind::Chain)
             .map_or(0, |frame| frame.base + self.wrap_columns());
-        let width = self.span_width_first_line(i, close + 1);
+        let width = self.span_width_first_line(i, self.hanging_end(i, close + 1));
         (usize::try_from(column).unwrap_or(0) + width <= limit).then_some(close + 1)
     }
 
@@ -3782,6 +3883,45 @@ impl<'a> Emitter<'a> {
         self.tokens.len()
     }
 
+    /// Whether `i` starts an element of a tuple or an argument behind the first one.
+    fn list_element(&self, i: usize) -> bool {
+        let open = self.layout.enclosing_open[i];
+        i > 0
+            && open != usize::MAX
+            && matches!(
+                self.tokens[open].ast.paren,
+                ParenKind::Tuple | ParenKind::ArgumentList
+            )
+            && self.tokens[i - 1].text(self.src) == ","
+            && self.layout.enclosing_open[i - 1] == open
+    }
+
+    /// Whether the `)` at `close` ends a call whose only argument is a lambda and may be left
+    /// on a line of its own, so that what precedes it only has to fit without it.
+    fn hangs(&self, close: usize) -> bool {
+        let open = self.layout.match_close[close];
+        self.tokens[close].text(self.src) == ")"
+            && open != usize::MAX
+            && self.group_spec(open).is_some_and(|spec| spec.before_rpar)
+            && self.holds_single_lambda(open)
+            && !self.tokens[open + 1..close].iter().any(|token| {
+                token.text(self.src) == "{"
+                    && matches!(
+                        token.ast.brace_owner,
+                        BraceOwner::Lambda | BraceOwner::AnonymousMethod
+                    )
+            })
+    }
+
+    /// End of `start..end` without a closing `)` that can hang below it.
+    fn hanging_end(&self, start: usize, end: usize) -> usize {
+        if end > start + 1 && self.hangs(end - 1) {
+            end - 1
+        } else {
+            end
+        }
+    }
+
     /// Whether the tokens `from..to` are written on one line and stay there.
     fn stays_on_one_line(&self, from: usize, to: usize) -> bool {
         (from..to).all(|j| {
@@ -3791,7 +3931,11 @@ impl<'a> Emitter<'a> {
             let closes_lambda = text == ")"
                 && self.layout.match_close[j] != usize::MAX
                 && self.holds_single_lambda(self.layout.match_close[j]);
-            (j == from || token.gap.newlines == 0 || closes_lambda)
+            // Its head joins the `(`.
+            let opens_lambda = j > 0
+                && self.tokens[j - 1].text(self.src) == "("
+                && self.holds_single_lambda(j - 1);
+            (j == from || token.gap.newlines == 0 || closes_lambda || opens_lambda)
                 && !text.contains('\n')
                 && !token.is_trivia()
                 && (text != "{" || self.layout.brace_inline[j])
@@ -3818,6 +3962,55 @@ impl<'a> Emitter<'a> {
             && !self.layout.brace_inline[brace]
             && self.stays_on_one_line(from, brace))
         .then_some(brace)
+    }
+
+    /// End of the expression that the one-line pattern `{ … }` at `open` finishes, with its
+    /// designation and the closers and separators behind it.
+    fn pattern_end(&self, open: usize) -> Option<usize> {
+        let test = self.prev_code(open)?;
+        if self.tokens[open].text(self.src) != "{"
+            || self.tokens[open].ast.brace != BraceKind::Pattern
+            || !self.layout.brace_inline[open]
+            || self.layout.match_close[open] == usize::MAX
+            || !matches!(self.tokens[test].text(self.src), "is" | "not")
+        {
+            return None;
+        }
+        let mut end = self.layout.match_close[open] + 1;
+        if self
+            .tokens
+            .get(end)
+            .is_some_and(|token| token.kind == TokenKind::Ident && token.gap.newlines == 0)
+        {
+            end += 1;
+        }
+        while self.tokens.get(end).is_some_and(|token| {
+            token.gap.newlines == 0
+                && matches!(token.text(self.src), ")" | "]" | ";" | ",")
+                && !self.hangs(end)
+        }) {
+            end += 1;
+        }
+        Some(end)
+    }
+
+    /// The one-line property pattern that ends the value `start..end`.
+    fn closing_pattern(&self, start: usize, end: usize) -> Option<usize> {
+        let level = self.layout.enclosing_open[start];
+        (start..end).rev().find(|&j| {
+            self.layout.enclosing_open[j] == level
+                && self.pattern_end(j).is_some_and(|last| last >= end)
+        })
+    }
+
+    /// Break in front of a one-line property pattern that does not fit behind its `is`.
+    fn pattern_break(&self, i: usize) -> Option<bool> {
+        let limit = self.wrap_limit()?;
+        if self.layout.inside_inline[i] {
+            return None;
+        }
+        let end = self.pattern_end(i)?;
+        Some(self.line_len + 1 + self.span_width_first_line(i, end) > limit)
     }
 
     /// Break decision in front of a value: after `=`, before an expression body or lambda
@@ -3864,14 +4057,20 @@ impl<'a> Emitter<'a> {
             if self.line_len + space + self.span_width_first_line(i, head_end) <= limit {
                 return Some(false);
             }
+            // A pattern at the end of the body moves below its `is` instead.
+            if let Some(brace) = self.closing_pattern(body, end)
+                && self.line_len + space + self.span_width(i, brace) <= limit
+            {
+                return Some(false);
+            }
             if !self.stays_on_one_line(i, end) {
                 return Some(true);
             }
-            if !self.fits_below(i, self.span_width(i, end), limit) {
+            if !self.fits_below(i, self.span_width(i, self.hanging_end(i, end)), limit) {
                 // Breaking inside the body is left to its own operators or arguments.
                 return Some(match self.trailing_call(body, end) {
                     Some(call) => {
-                        self.holds_single_lambda(call)
+                        (self.holds_single_lambda(call) && !self.hangs(end - 1))
                             || self.line_len + space + self.span_width(i, call + 1) > limit
                     }
                     None => !(body + 1..end).any(|j| {
@@ -3897,6 +4096,28 @@ impl<'a> Emitter<'a> {
                 }));
             }
             return Some(true);
+        }
+
+        if prev_text == "=>"
+            && !wrap.before_arrow_with_expressions
+            && self.tokens[prev].ast.has(flags::LAMBDA)
+            && brace != BraceKind::SwitchExpression
+            && !matches!(text, "{" | "[" | "new")
+        {
+            // The body of a lambda moves below the arrow when it does not fit behind it.
+            let end = self.value_end(i);
+            if !self.stays_on_one_line(i, end) || self.closing_pattern(i, end).is_some() {
+                return None;
+            }
+            let mut tail = end;
+            while self.tokens.get(tail).is_some_and(|token| {
+                token.gap.newlines == 0 && matches!(token.text(self.src), ")" | "]" | "," | ";")
+            }) {
+                tail += 1;
+            }
+            let width = self.span_width(i, tail);
+            return (self.line_len + space + width > limit && self.fits_below(i, width, limit))
+                .then_some(true);
         }
 
         if prev_text == "return" {
@@ -3942,6 +4163,15 @@ impl<'a> Emitter<'a> {
             if self.line_len + space + width <= limit {
                 return Some(false);
             }
+            let hanging = self.hanging_end(i, end);
+            let below = if hanging < end {
+                self.span_width(i, hanging)
+            } else {
+                width
+            };
+            if assigned && self.closing_pattern(i, end).is_some() {
+                return Some(false);
+            }
             // An object initializer moves below its expression instead.
             let moves_brace = self.layout.match_close[end - 1] != usize::MAX
                 && self.layout.moved_brace[self.layout.match_close[end - 1]];
@@ -3956,7 +4186,7 @@ impl<'a> Emitter<'a> {
             // The value of a switch arm only moves when it cannot be broken itself.
             if !moves_brace
                 && !(arm && breakable)
-                && self.fits_below(i, width, limit)
+                && self.fits_below(i, below, limit)
                 && (!breakable || self.prefers_line_below(i, end, width, limit))
             {
                 return Some(true);
@@ -4087,6 +4317,7 @@ impl<'a> Emitter<'a> {
         let mut end = end;
         while end < self.tokens.len()
             && matches!(self.tokens[end].text(self.src), ")" | "]")
+            && !self.hangs(end)
             && self.tokens[end].gap.newlines == 0
         {
             end += 1;
@@ -4094,7 +4325,7 @@ impl<'a> Emitter<'a> {
         if self
             .tokens
             .get(end)
-            .is_some_and(|token| token.text(self.src) == ",")
+            .is_some_and(|token| matches!(token.text(self.src), "," | ";"))
         {
             end += 1;
         }
@@ -4591,9 +4822,14 @@ impl<'a> Emitter<'a> {
             .sum();
         // With a single element there is no comma to chop at, so wrapping inside the
         // delimiters would only move one argument: ReSharper leaves such a line long.
+        let separator = usize::from(
+            self.tokens
+                .get(close + 1)
+                .is_some_and(|token| matches!(token.text(self.src), ";" | ",")),
+        );
         let too_long = self
             .wrap_limit()
-            .is_some_and(|limit| self.line_len + width > limit)
+            .is_some_and(|limit| self.line_len + width + separator > limit)
             && has_separator;
         // An argument list whose content spans lines is chopped even when none of its own
         // separators is broken. Without a comma that only moves the argument below the `(`.
@@ -4731,7 +4967,11 @@ impl<'a> Emitter<'a> {
                     BraceOwner::Lambda | BraceOwner::AnonymousMethod
                 )
                 && !self.layout.brace_inline[j];
-            if j > from && (self.tokens[j].gap.newlines > 0 || body) {
+            // The head of a lone lambda joins the `(`.
+            let joined = j > 0
+                && self.tokens[j - 1].text(self.src) == "("
+                && self.holds_single_lambda(j - 1);
+            if j > from && ((self.tokens[j].gap.newlines > 0 && !joined) || body) {
                 break;
             }
             width += self.tokens[j].text(self.src).chars().count();
@@ -4799,7 +5039,18 @@ impl<'a> Emitter<'a> {
         if !spec.before_rpar || self.group_chop[open] == Some(true) || self.group_open_break[open] {
             return None;
         }
-        Some(self.wrapped_inside[open])
+        let mut tail = i;
+        while self.tokens.get(tail).is_some_and(|token| {
+            (tail == i || token.gap.newlines == 0)
+                && matches!(token.text(self.src), ")" | "]" | ";" | ",")
+        }) {
+            tail += 1;
+        }
+        let overflows = self.hangs(i)
+            && self
+                .wrap_limit()
+                .is_some_and(|limit| self.line_len + self.span_width_first_line(i, tail) > limit);
+        Some(self.wrapped_inside[open] || overflows)
     }
 
     /// Break decision for the `where` that starts a type-parameter constraint clause.
@@ -5231,6 +5482,31 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Whether the declaration at `i` sits below its documentation, which other comments may
+    /// follow. No blank line separates the two.
+    fn follows_doc_comment(&self, i: usize) -> bool {
+        !matches!(
+            self.tokens[i].ast.decl_start,
+            DeclKind::None | DeclKind::Namespace
+        ) && self.tokens[..i]
+            .iter()
+            .rev()
+            .take_while(|token| token.kind.is_comment())
+            .any(|token| {
+                token.kind == TokenKind::LineComment && token.text(self.src).starts_with("///")
+            })
+    }
+
+    /// Whether the type declared at `i` follows another one in a file-scoped namespace, where
+    /// `ReSharper` keeps a single blank line at most.
+    fn type_in_file_scoped_namespace(&self, i: usize) -> bool {
+        i > 0
+            && self.tokens[i].ast.decl_start == DeclKind::Type
+            && self.layout.enclosing_open[i] == usize::MAX
+            && matches!(self.tokens[i - 1].text(self.src), "}" | ";")
+            && self.layout.file_scoped_namespace
+    }
+
     /// Line breaks before token `i`: the structural layout decision from
     /// [`Self::base_newlines_before`] clamped to ReSharper's blank-line limits.
     ///
@@ -5243,7 +5519,14 @@ impl<'a> Emitter<'a> {
             return 0;
         }
         let (min, max) = self.blank_bounds(i);
-        let max = max.max(min);
+        if self.follows_doc_comment(i) {
+            return 1;
+        }
+        let max = if self.type_in_file_scoped_namespace(i) {
+            min.max(1)
+        } else {
+            max.max(min)
+        };
         base.max(min + 1).min(max + 1)
     }
 
@@ -5817,6 +6100,9 @@ impl<'a> Emitter<'a> {
             i - 1
         };
         if expressions.chopped_ternary[break_token] && !in_inline && !token.is_trivia() {
+            return 1;
+        }
+        if expressions.trailing_colon[i - 1] && !in_inline {
             return 1;
         }
         if expressions.misplaced_break[i] {

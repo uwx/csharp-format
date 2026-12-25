@@ -75,6 +75,8 @@ pub(crate) struct Expressions {
     pub multiline_binary: Vec<bool>,
     /// `?` and `:` tokens of conditionals chopped onto lines of their own.
     pub chopped_ternary: Vec<bool>,
+    /// The `:` of conditionals that end their line, with the next rung of a ladder below.
+    pub trailing_colon: Vec<bool>,
     /// Tokens written on the wrong side of a `?` or `:` break, which join the line above.
     pub misplaced_break: Vec<bool>,
 }
@@ -592,6 +594,53 @@ impl Reader<'_> {
         })
     }
 
+    /// Lay out the `:` of a rung in a ladder that keeps every `?` next to its condition. The
+    /// colons end their lines unless the author started a line with one of them.
+    fn break_ladder(&mut self, index: usize) {
+        let mut root = index;
+        while let Some(parent) = self.conditionals[root].ladder_parent {
+            root = parent;
+        }
+        let rungs: Vec<Conditional> =
+            std::iter::successors(Some(root), |&rung| self.conditionals[rung].ladder_child)
+                .map(|rung| self.conditionals[rung])
+                .collect();
+        let conditional = self.conditionals[index];
+        // A break behind a `?` is taken back.
+        let after = conditional.question + 1;
+        if self.tokens.get(after).is_some_and(|next| !next.is_trivia()) {
+            self.out.misplaced_break[after] = true;
+        }
+        let broken = |i: usize| {
+            self.tokens
+                .get(i)
+                .is_some_and(|token| token.gap.newlines > 0)
+        };
+        let (start, end) = (self.conditionals[root].start, self.conditionals[root].end);
+        let multiline = (start..end).any(|j| {
+            (j > start
+                && broken(j)
+                && (self.tokens[j].is_trivia() || !rungs.iter().any(|rung| rung.question + 1 == j)))
+                || self.text(j).contains('\n')
+        });
+        if !multiline {
+            return;
+        }
+        let colon = conditional.colon;
+        if conditional.ladder_child.is_none() && !broken(colon) && !broken(colon + 1) {
+            return;
+        }
+        if rungs.iter().any(|rung| broken(rung.colon)) {
+            self.out.chopped_ternary[colon] = true;
+        } else if self
+            .tokens
+            .get(colon + 1)
+            .is_some_and(|next| !next.is_trivia())
+        {
+            self.out.trailing_colon[colon] = true;
+        }
+    }
+
     fn chop_conditionals(&mut self) {
         // In source order, so a ladder is visited from its first rung down.
         let count = self.conditionals.len();
@@ -650,6 +699,8 @@ impl Reader<'_> {
             if chop {
                 self.out.chopped_ternary[conditional.question] = true;
                 self.out.chopped_ternary[conditional.colon] = true;
+            } else if compact[index] && self.break_before_ternary {
+                self.break_ladder(index);
             } else if multiline[index] {
                 // A ladder written with trailing colons keeps them.
                 let leading = self
@@ -700,6 +751,7 @@ pub(crate) fn read(
             conditional: vec![None; n],
             multiline_binary: vec![false; n],
             chopped_ternary: vec![false; n],
+            trailing_colon: vec![false; n],
             misplaced_break: vec![false; n],
         },
     };
