@@ -135,7 +135,8 @@ the original source with `changed = false`.
   them): at most 2 blank lines; blank lines before `{` and between `}` and
   `else`/`catch`/`finally` are preserved; `#region` is indented with code while
   `#if` stays at column 0; single-line `try`/`if`/`lock`/`using` blocks are
-  expanded; initializers, lambda bodies and accessor bodies may stay inline.
+  expanded; initializers may stay inline; lambda, anonymous method and accessor
+  bodies with one simple statement are joined onto one line when they fit.
 - Attribute placement: fields stay on the declaration line; properties,
   indexers and events only when the whole declaration is single-line; a doc
   comment forces them onto their own line; an attribute list of 39+ characters

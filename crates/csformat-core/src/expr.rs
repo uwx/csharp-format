@@ -34,7 +34,7 @@ pub(crate) struct ExprFrame {
     pub end: usize,
     pub kind: FrameKind,
     /// Broken at one of its own break points: a chain before a dot, a conditional before
-    /// its `?`, a tuple after a comma.
+    /// its `?`, a tuple after a comma, a binary expression next to an operator.
     pub broken: bool,
 }
 
@@ -301,7 +301,14 @@ impl Reader<'_> {
                 start,
                 end,
                 kind: FrameKind::Binary,
-                broken: false,
+                broken: operators.iter().any(|&(operator, _)| {
+                    (start..end).contains(&operator)
+                        && (self.tokens[operator].gap.newlines > 0
+                            || self
+                                .tokens
+                                .get(operator + 1)
+                                .is_some_and(|next| next.gap.newlines > 0))
+                }),
             });
         }
     }

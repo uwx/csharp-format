@@ -657,10 +657,7 @@ fn multiline_nested_invocation_chops_outer_arguments() {
             indices,
             start,
             count,
-            Comparer<int>.Create((a, b) =>
-                {
-                    return a.CompareTo(b);
-                }
+            Comparer<int>.Create((a, b) => { return a.CompareTo(b); }
             )
         );
     }

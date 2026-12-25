@@ -302,7 +302,15 @@ impl Layout {
                     BraceKind::Block => {
                         matches!(owner, BraceOwner::Accessor | BraceOwner::AnonymousMethod)
                             || (owner == BraceOwner::Lambda
-                                && (in_hole || block_is_simple(source, tokens, open, close)))
+                                && (in_hole
+                                    || block_is_simple(
+                                        source,
+                                        tokens,
+                                        open,
+                                        close,
+                                        &brace_match,
+                                        &brace_inline,
+                                    )))
                             || (owner == BraceOwner::Control
                                 && options.keep.embedded_block_arrangement)
                     }
@@ -316,7 +324,13 @@ impl Layout {
         // `place_*_on_single_line` both joins simple constructs written over several lines
         // and expands the ones the options turn off.
         let place = &options.place;
-        for open in 0..n {
+        let inline_limit = if options.wrap.enabled {
+            options.wrap.max_length.or(options.max_line_length)
+        } else {
+            None
+        };
+        // Inner braces first: a body stays simple around a lambda that is joined itself.
+        for open in (0..n).rev() {
             if tokens[open].text(source) != "{" {
                 continue;
             }
@@ -333,21 +347,47 @@ impl Layout {
                     }
                     let collapse = match owner {
                         BraceOwner::Accessor => place.simple_accessor_on_single_line,
-                        BraceOwner::AnonymousMethod => place.simple_anonymousmethod_on_single_line,
+                        // Holes of interpolated strings keep the author's arrangement.
+                        BraceOwner::Lambda if in_hole => continue,
+                        BraceOwner::Lambda | BraceOwner::AnonymousMethod => {
+                            place.simple_anonymousmethod_on_single_line
+                                && options.preserve_single_line_blocks
+                                && lambda_fits(
+                                    source,
+                                    tokens,
+                                    open,
+                                    close,
+                                    inline_limit,
+                                    options.continuation_indent_size,
+                                )
+                        }
                         BraceOwner::Method
                         | BraceOwner::Constructor
                         | BraceOwner::Destructor
                         | BraceOwner::Operator
                         | BraceOwner::LocalFunction => place.simple_method_on_single_line,
                         BraceOwner::Control => place.simple_embedded_block_on_same_line,
-                        // Lambdas keep the author's arrangement.
                         _ => continue,
                     };
-                    brace_inline[open] = collapse && block_is_simple(source, tokens, open, close);
+                    brace_inline[open] = collapse
+                        && block_is_simple(
+                            source,
+                            tokens,
+                            open,
+                            close,
+                            &brace_match,
+                            &brace_inline,
+                        );
                 }
                 BraceKind::AccessorList => {
-                    let (bodyless, simple) =
-                        accessor_list_flags(source, tokens, open, close, &brace_match);
+                    let (bodyless, simple) = accessor_list_flags(
+                        source,
+                        tokens,
+                        open,
+                        close,
+                        &brace_match,
+                        &brace_inline,
+                    );
                     brace_inline[open] = comments_stay_inline(source, tokens, open, close)
                         && (bodyless || simple)
                         && ((bodyless && place.abstract_accessorholder_on_single_line)
@@ -834,7 +874,14 @@ fn token_kind_is_where_clause(tokens: &[Token], source: &str, i: usize) -> bool 
 
 /// Whether the block `open..close` holds at most one simple statement (an expression or a
 /// control transfer) on a single line: no comments, no directives and no nested blocks.
-fn block_is_simple(source: &str, tokens: &[Token], open: usize, close: usize) -> bool {
+fn block_is_simple(
+    source: &str,
+    tokens: &[Token],
+    open: usize,
+    close: usize,
+    brace_match: &[usize],
+    brace_inline: &[bool],
+) -> bool {
     if tokens[open + 1].is_trivia() {
         return false;
     }
@@ -849,11 +896,16 @@ fn block_is_simple(source: &str, tokens: &[Token], open: usize, close: usize) ->
     }
     let mut statements = 0usize;
     let mut depth = 0i32;
-    for token in &tokens[open + 1..close] {
+    // End of the inner braces that are joined onto one line; their breaks do not count.
+    let mut joined = open;
+    for (j, token) in tokens.iter().enumerate().take(close).skip(open + 1) {
         if token.is_trivia() && !is_inline_comment(source, token) {
             return false;
         }
-        if token.start > tokens[open + 1].start && token.gap.newlines > 0 {
+        if brace_inline[j] && brace_match[j] != usize::MAX {
+            joined = joined.max(brace_match[j]);
+        }
+        if j > open + 1 && token.gap.newlines > 0 && j > joined {
             return false;
         }
         match token.text(source) {
@@ -864,6 +916,80 @@ fn block_is_simple(source: &str, tokens: &[Token], open: usize, close: usize) ->
         }
     }
     statements <= 1
+}
+
+/// Whether the lambda or anonymous method with the body `open..=close` fits on one line, either where it is or
+/// behind a break in front of it. A lambda whose head spans lines or holds a comment does not.
+fn lambda_fits(
+    source: &str,
+    tokens: &[Token],
+    open: usize,
+    close: usize,
+    limit: Option<usize>,
+    continuation: usize,
+) -> bool {
+    // The head: `async (a, b) =>` or `delegate(int a)`.
+    let arrow = tokens[..open]
+        .iter()
+        .rposition(|token| !token.is_trivia())
+        .unwrap_or(0);
+    let mut start = arrow;
+    let mut depth = 0usize;
+    while start > 0 {
+        let before = tokens[start - 1].text(source);
+        match before {
+            ")" | "]" | "}" => depth += 1,
+            "(" | "[" | "{" if depth == 0 => break,
+            "(" | "[" | "{" => depth -= 1,
+            "," | "=" | "+=" | "-=" | ":" | "?" | "??" | "??=" | "=>" | "return" | ";"
+                if depth == 0 =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        start -= 1;
+    }
+    if tokens[(start + 1).min(open)..open].iter().any(|token| {
+        token.gap.newlines > 0 || (token.is_trivia() && !is_inline_comment(source, token))
+    }) || (tokens[open].gap.newlines > 0 && tokens[open - 1].kind == TokenKind::LineComment)
+    {
+        return false;
+    }
+    let Some(limit) = limit else {
+        return true;
+    };
+    // The closing delimiters and separators behind the body stay on its line.
+    let tail = tokens[close + 1..]
+        .iter()
+        .take_while(|token| matches!(token.text(source), ")" | "]" | "," | ";"))
+        .take_while(|token| token.gap.newlines == 0)
+        .count();
+    let mut width = 0;
+    for (offset, token) in tokens[start..=close + tail].iter().enumerate() {
+        let gap = token.gap.newlines > 0 || token.gap.spaces > 0 || token.gap.tabs > 0;
+        width += usize::from(offset > 0 && gap) + token.text(source).chars().count();
+        if width > limit {
+            return false;
+        }
+    }
+    let line = source[..tokens[start].start]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    if tokens[start].start - line + width <= limit {
+        return true;
+    }
+    // An argument behind a comma can move to a line of its own, and so can a call that
+    // follows another one (`.A().B(lambda)`).
+    let below = line_indentation(source, tokens[start].start) + continuation;
+    let text = |back: usize| start.checked_sub(back).map(|j| tokens[j].text(source));
+    match text(1) {
+        Some(",") => below + width <= limit,
+        Some("(") if text(3) == Some(".") && text(4) == Some(")") => {
+            below + (tokens[start].start - tokens[start - 3].start) + width <= limit
+        }
+        _ => false,
+    }
 }
 
 /// Whether the first code token before `i` is `word`.
@@ -879,7 +1005,7 @@ fn prev_code_is(tokens: &[Token], source: &str, i: usize, word: &str) -> bool {
     false
 }
 
-/// Whether `open..close` holds no comments or directives.
+/// Whether the token is a one-line block comment behind other code.
 fn is_inline_comment(source: &str, token: &Token) -> bool {
     token.kind == TokenKind::BlockComment
         && token.gap.newlines == 0
@@ -895,6 +1021,7 @@ fn comments_stay_inline(source: &str, tokens: &[Token], open: usize, close: usiz
             .all(|token| !token.is_trivia() || is_inline_comment(source, token))
 }
 
+/// Whether `open..close` holds no comments or directives.
 fn range_has_no_trivia(tokens: &[Token], open: usize, close: usize) -> bool {
     tokens[open + 1..close]
         .iter()
@@ -1001,6 +1128,7 @@ fn accessor_list_flags(
     open: usize,
     close: usize,
     brace_match: &[usize],
+    brace_inline: &[bool],
 ) -> (bool, bool) {
     let mut bodyless = true;
     let mut simple = true;
@@ -1020,7 +1148,7 @@ fn accessor_list_flags(
                 simple = false;
                 break;
             }
-            if !block_is_simple(source, tokens, j, body_close) {
+            if !block_is_simple(source, tokens, j, body_close, brace_match, brace_inline) {
                 simple = false;
             }
             j = body_close + 1;
@@ -1886,7 +2014,8 @@ impl<'a> Emitter<'a> {
                 break;
             }
             match frame.kind {
-                FrameKind::Header | FrameKind::Binary => return frame.column,
+                FrameKind::Header => return frame.column,
+                FrameKind::Binary if frame.broken => return frame.column,
                 FrameKind::Tuple if frame.broken => return frame.base + self.wrap_columns(),
                 _ => {}
             }
@@ -2453,16 +2582,7 @@ impl<'a> Emitter<'a> {
                                 | ParenKind::PrimaryConstructorParameterList
                                 | ParenKind::AttributeArguments
                         ) {
-                            // Without a break before the `)` the body closes the call and
-                            // lines up with it.
-                            let hugs = self.layout.match_close[i] != usize::MAX
-                                && self.holds_single_lambda(open)
-                                && !self.group_spec(open).is_some_and(|spec| spec.before_rpar);
-                            return if hugs {
-                                paren.indent
-                            } else {
-                                paren.indent + unit
-                            };
+                            return self.argument_block_indent(i, open, paren);
                         }
                     }
                     // A head that spans several lines still aligns its body with the line
@@ -2730,7 +2850,7 @@ impl<'a> Emitter<'a> {
             && let Some(paren) = self.paren_stack.last()
             && paren.line == self.line
         {
-            return paren.indent + self.wrap_columns();
+            return self.argument_block_indent(i, open, paren);
         }
         self.effective_indent(i)
     }
@@ -3176,7 +3296,7 @@ impl<'a> Emitter<'a> {
         if let Some(wrap) = self.operator_break(i) {
             return wrap;
         }
-        if self.lone_operand_break(i) {
+        if self.lone_operand_break(i) || self.breaks_behind_block(i) {
             return true;
         }
         // ReSharper does not break right after a lambda arrow.
@@ -3897,6 +4017,98 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Column of the braces at `i` that belong to an argument of the call opened at `open`.
+    fn argument_block_indent(&self, i: usize, open: usize, paren: &ParenFrame) -> i32 {
+        if self.list_has_break(open) || self.overflows_behind(i, open, paren) {
+            return paren.indent + self.wrap_columns();
+        }
+        // Otherwise the braces hug the call and line up with its line, unless an expression
+        // around it goes on below.
+        let mut operand = false;
+        for frame in self.open_frames.iter().rev() {
+            match frame.kind {
+                FrameKind::Chain if frame.broken && frame.level == open => {
+                    return self.effective_indent(i);
+                }
+                _ if frame.line != self.line => break,
+                FrameKind::Chain | FrameKind::Binary if frame.broken => return paren.indent,
+                FrameKind::Header => return paren.indent,
+                FrameKind::Binary => operand = true,
+                _ => {}
+            }
+        }
+        if operand {
+            self.cur_line_column
+        } else {
+            paren.indent
+        }
+    }
+
+    /// Whether the argument at `i` moves below the `},` of an expanded argument in front of it,
+    /// because it does not fit behind the comma.
+    fn breaks_behind_block(&self, i: usize) -> bool {
+        let Some(limit) = self.wrap_limit() else {
+            return false;
+        };
+        let open = self.layout.enclosing_open[i];
+        if i < 2
+            || open == usize::MAX
+            || self.tokens[open].ast.paren != ParenKind::ArgumentList
+            || self.tokens[i - 1].text(self.src) != ","
+            || self.tokens[i - 2].text(self.src) != "}"
+            || self.layout.enclosing_open[i - 1] != open
+            || self.layout.inside_inline[i - 2]
+        {
+            return false;
+        }
+        let end = (i..self.tokens.len())
+            .find(|&j| {
+                j == self.layout.match_close[open]
+                    || (self.layout.enclosing_open[j] == open
+                        && self.tokens[j].text(self.src) == ","
+                        && !self.layout.inside_generics[j])
+            })
+            .unwrap_or(i);
+        self.line_len + 1 + self.span_width_first_line(i, end) + 1 > limit
+    }
+
+    /// Whether the arguments behind the braces at `i` do not fit on the line of the `}`, so
+    /// that the list is going to be broken there.
+    fn overflows_behind(&self, i: usize, open: usize, paren: &ParenFrame) -> bool {
+        let (brace, close) = (self.layout.match_close[i], self.layout.match_close[open]);
+        let Some(limit) = self.wrap_limit() else {
+            return false;
+        };
+        brace != usize::MAX
+            && close != usize::MAX
+            && self.tokens[brace + 1].text(self.src) == ","
+            && usize::try_from(paren.indent).unwrap_or(0)
+                + self.span_width_first_line(brace, close + 1)
+                > limit
+    }
+
+    /// Whether a line break separates the elements of the list opened at `open`, or its last
+    /// element from the closing delimiter.
+    fn list_has_break(&self, open: usize) -> bool {
+        if self.group_spec(open).is_some_and(|spec| spec.before_rpar)
+            || self.group_chop[open] == Some(true)
+        {
+            return true;
+        }
+        let close = self.layout.match_close[open];
+        close != usize::MAX
+            && (open + 1..=close).any(|j| {
+                self.layout.enclosing_open[j] == open
+                    && self.tokens[j].gap.newlines > 0
+                    && self.prev_code(j).is_some_and(|prev| {
+                        j == close
+                            || prev == open
+                            || (self.tokens[prev].text(self.src) == ","
+                                && !self.layout.inside_generics[prev])
+                    })
+            })
+    }
+
     /// Whether the only argument of the call opened at `open` is a lambda. ReSharper keeps
     /// its head next to the parenthesis.
     fn holds_single_lambda(&self, open: usize) -> bool {
@@ -3918,6 +4130,18 @@ impl<'a> Emitter<'a> {
             }
         }
         lambda
+    }
+
+    /// Whether the author's line break before `j` survives: breaks inside a body that is
+    /// joined onto one line do not.
+    fn source_break(&self, j: usize) -> bool {
+        self.tokens[j].gap.newlines > 0
+            && !self.layout.inside_inline[j]
+            && !(self.layout.brace_inline[j]
+                && matches!(
+                    self.tokens[j].ast.brace_owner,
+                    BraceOwner::Lambda | BraceOwner::AnonymousMethod
+                ))
     }
 
     /// Decide, when the opener has been written, whether this group is chopped.
@@ -3957,7 +4181,7 @@ impl<'a> Emitter<'a> {
         // already exists, otherwise a nested construct that must span lines would make every
         // enclosing list look too long and chop it.
         let width: usize = (open + 1..=close)
-            .take_while(|&j| self.tokens[j].gap.newlines == 0)
+            .take_while(|&j| !self.source_break(j))
             .map(|j| {
                 let len = self.tokens[j].text(self.src).chars().count();
                 len + usize::from(self.layout.space_before[j])
@@ -3979,9 +4203,8 @@ impl<'a> Emitter<'a> {
             && !lambda_only
             && self.next_code(open).is_some_and(|first| first < close)
             && (has_separator || spec.after_lpar)
-            && (open + 1..=close).any(|j| {
-                self.tokens[j].gap.newlines > 0 || self.tokens[j].text(self.src).contains('\n')
-            });
+            && (open + 1..=close)
+                .any(|j| self.source_break(j) || self.tokens[j].text(self.src).contains('\n'));
         // The header of a `for` statement is broken at every semicolon or at none.
         let broken_header = self.tokens[open].ast.paren == ParenKind::For
             && (open + 1..close).any(|j| self.tokens[j].gap.newlines > 0);
@@ -5104,14 +5327,7 @@ impl<'a> Emitter<'a> {
             return 0;
         }
         // The head of a lone lambda argument stays next to the `(`.
-        if pt == "("
-            && gap > 0
-            && !token.is_trivia()
-            && self
-                .group_spec(i - 1)
-                .is_some_and(|spec| spec.after_lpar && spec.style == WrapStyle::ChopIfLong)
-            && self.holds_single_lambda(i - 1)
-        {
+        if pt == "(" && gap > 0 && !token.is_trivia() && self.holds_single_lambda(i - 1) {
             return 0;
         }
         // A collection expression that spans lines is laid out like a block.
@@ -5501,8 +5717,12 @@ impl<'a> Emitter<'a> {
                 // An empty statement after a block keeps its own line (`}` then `;`).
                 return gap.min(cap);
             }
-            if matches!(ct, ";" | "," | ")" | "]" | "." | "?." | "!" | "=") {
+            if matches!(ct, ";" | "," | ")" | "]" | "!" | "=") {
                 return 0;
+            }
+            // A member access keeps the author's break, but no blank line.
+            if matches!(ct, "." | "?.") {
+                return gap.min(1);
             }
             if token.kind.is_comment() {
                 // A comment attaches to the code around it; keep the author's gap.
