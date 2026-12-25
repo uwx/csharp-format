@@ -127,18 +127,20 @@ pub struct AstInfo {
     pub paren: ParenKind,
     /// The `(` of a lambda expression's or anonymous method's parameter list.
     pub lambda_parameter_list: bool,
+    /// The parentheses of a tuple type (`(int A, int B)`).
+    pub tuple_type: bool,
     pub bracket: BracketKind,
     pub angle: AngleKind,
     pub colon: ColonKind,
     pub comma: CommaKind,
     pub semicolon: SemicolonKind,
     pub operator: OperatorKind,
-    /// Byte range of the enclosing chain of identical binary operators.
-    pub binary_chain: Option<(usize, usize)>,
     /// The token is the first token of a member/local-function declaration.
     pub member_start: bool,
     /// The token is the declared name of a type declaration (`class Foo`, `delegate void F`).
     pub type_name: bool,
+    /// The nearest enclosing declaration is a field-like event.
+    pub event_field: bool,
     /// The token is an attribute bracket belonging to a declaration (not to a parameter).
     pub member_attribute: bool,
     /// The token is inside a `switch_section` (a `case` block).
@@ -171,8 +173,8 @@ pub struct AstInfo {
     pub decl_multiline: bool,
     /// Kind of the outer declaration ending at this token.
     pub decl_end: DeclKind,
-    /// Whether that declaration spans several source lines.
-    pub decl_end_multiline: bool,
+    /// Start byte of that declaration.
+    pub decl_end_start: usize,
     /// Kind of the outer statement starting at this token.
     pub stmt_start: StmtKind,
     /// When the token starts a statement that is the direct body of another statement,
@@ -198,6 +200,12 @@ pub struct AstInfo {
     pub stmt_end_multiline: bool,
     /// Whether that statement (or a nested unbraced body) owns a block.
     pub stmt_end_has_block: bool,
+    /// The token belongs to an `extern alias` directive.
+    pub extern_alias: bool,
+    /// The token terminates an `extern alias` directive.
+    pub extern_alias_end: bool,
+    /// The `and`/`or` of a combined pattern.
+    pub pattern_operator: bool,
     /// The token terminates the last `using` directive of a using list.
     pub using_end: bool,
     /// Whether the token belongs to a `using` directive at namespace or file scope.
@@ -551,7 +559,7 @@ impl Syntax {
         let mut decl_start = DeclKind::None;
         let mut decl_multiline = false;
         let mut decl_end = DeclKind::None;
-        let mut decl_end_multiline = false;
+        let mut decl_end_start = 0;
         let mut stmt_start = StmtKind::None;
         let mut stmt_parent = StmtKind::None;
         let mut stmt_parent_start = 0usize;
@@ -568,7 +576,6 @@ impl Syntax {
         let mut stmt_end_has_block = false;
         let mut stmt_end_control = 0u8;
         let mut stmt_end_control_level = 0u8;
-        let mut binary_chain_active = token.kind == TokenKind::Punct;
         loop {
             let node = cursor.node();
             let kind = node.kind();
@@ -577,19 +584,6 @@ impl Syntax {
                 parent_start = node.start_byte();
             } else if depth == 2 {
                 grandparent_kind = kind;
-            }
-            if depth > 0 && binary_chain_active {
-                if kind == "binary_expression"
-                    && node
-                        .child_by_field_name("operator")
-                        .is_some_and(|operator| {
-                            source.get(operator.byte_range()) == source.get(token.start..token.end)
-                        })
-                {
-                    info.binary_chain = Some((node.start_byte(), node.end_byte()));
-                } else {
-                    binary_chain_active = false;
-                }
             }
             if kind == "ERROR" || node.is_missing() {
                 info.in_error = true;
@@ -620,7 +614,7 @@ impl Syntax {
                 }
                 if node.end_byte() == token.end {
                     decl_end = decl_kind_of(kind, node);
-                    decl_end_multiline = multiline;
+                    decl_end_start = node.start_byte();
                 }
             }
             if is_statement_kind(kind) {
@@ -680,6 +674,10 @@ impl Syntax {
             if is_member_declaration(kind) && node.start_byte() == token.start {
                 info.member_start = true;
             }
+            if depth == 1 && kind == "extern_alias_directive" {
+                info.extern_alias = true;
+                info.extern_alias_end = node.end_byte() == token.end;
+            }
             if depth == 1 && kind == "using_directive" {
                 info.using_directive = true;
                 if node.start_byte() == token.start {
@@ -722,6 +720,8 @@ impl Syntax {
         info.brace = brace_kind(parent_kind, grandparent_kind);
         info.brace_owner = brace_owner(parent_kind, grandparent_kind);
         info.paren = paren_kind(parent_kind, grandparent_kind);
+        info.pattern_operator = matches!(parent_kind, "and_pattern" | "or_pattern");
+        info.tuple_type = parent_kind == "tuple_type";
         info.lambda_parameter_list = parent_kind == "parameter_list"
             && matches!(
                 grandparent_kind,
@@ -740,7 +740,7 @@ impl Syntax {
         info.decl_start = decl_start;
         info.decl_multiline = decl_multiline;
         info.decl_end = decl_end;
-        info.decl_end_multiline = decl_end_multiline;
+        info.decl_end_start = decl_end_start;
         info.stmt_start = stmt_start;
         info.stmt_parent = stmt_parent;
         info.stmt_parent_start = stmt_parent_start;
@@ -758,6 +758,7 @@ impl Syntax {
         info.stmt_end_control = stmt_end_control;
         info.stmt_end_control_level = stmt_end_control_level;
         info.local_function = nearest_decl == "local_function_statement";
+        info.event_field = nearest_decl == "event_field_declaration";
         info.type_declaration = is_type_declaration(nearest_decl);
         info.attribute = if nearest_decl.is_empty() {
             AttributePlacement::None
@@ -945,7 +946,10 @@ fn comma_kind(parent: &str) -> CommaKind {
         "base_list" => CommaKind::BaseList,
         "variable_declaration" | "using_variable_declaration" => CommaKind::VariableDeclaration,
         "array_rank_specifier" => CommaKind::ArrayRank,
-        "initializer_expression" | "with_initializer" | "with_expression" => CommaKind::Initializer,
+        "initializer_expression"
+        | "with_initializer"
+        | "with_expression"
+        | "anonymous_object_creation_expression" => CommaKind::Initializer,
         "switch_expression" => CommaKind::SwitchExpression,
         "enum_member_declaration_list" => CommaKind::EnumBody,
         "tuple_expression" => CommaKind::Tuple,

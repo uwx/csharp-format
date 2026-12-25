@@ -1,14 +1,17 @@
 //! Layout engine: turns the token stream into formatted source.
 //!
-//! The engine never rewrites token text. It only decides, for every token, whether it
+//! The engine only decides, for every token, whether it
 //! starts a new line, how far it is indented, and whether a space precedes it. That makes
-//! the transformation trivially lossless: the sequence of tokens (and therefore all
-//! comments, directives and literals) is preserved exactly.
+//! the transformation trivially lossless: the sequence of tokens is preserved exactly. The
+//! whitespace inside a token changes in three places only: the margin of raw strings and
+//! block comments follows their line, and `interpolation` spaces the code in string holes.
 
 use crate::config::{
     AlignIndentStyle, BraceCategory, EndOfLine, FormatOptions, IndentUnit, SameLinePlacement,
     SpecialIndent, WrapStyle,
 };
+use crate::expr::{self, Expressions, FrameKind};
+use crate::interpolation::{format_holes, lay_out_holes};
 use crate::lexer::{Token, TokenKind, lex};
 use crate::syntax::{
     AngleKind, AttributePlacement, BraceKind, BraceOwner, BracketKind, ColonKind, CommaKind,
@@ -17,6 +20,10 @@ use crate::syntax::{
 
 /// Placeholder for a line break inserted by the emitter.
 const SEPARATOR: char = '\u{1}';
+
+/// Passes a document may take to settle: a break made for one construct can chop the
+/// constructs around it, one nesting level per pass.
+const MAX_PASSES: usize = 16;
 
 /// Result of formatting one document.
 #[derive(Clone, Debug, Default)]
@@ -35,9 +42,13 @@ pub struct FormatResult {
 /// never stabilises we leave the source untouched.
 #[must_use]
 pub fn format_source(source: &str, options: &FormatOptions) -> FormatResult {
-    let result = format_once(source, options);
-    if result.output == source {
-        return result;
+    let spaced = format_holes(source, options);
+    let result = format_once(&spaced, options);
+    if result.output == spaced {
+        return FormatResult {
+            changed: result.output != source,
+            ..result
+        };
     }
 
     // Some layout decisions depend on the shape of the previous pass (for example, whether a
@@ -47,7 +58,7 @@ pub fn format_source(source: &str, options: &FormatOptions) -> FormatResult {
     let parse_errors = result.parse_errors;
     let mut output = result.output;
     let mut stable = false;
-    for _ in 0..3 {
+    for _ in 0..MAX_PASSES {
         let next = format_once(&output, options).output;
         if next == output {
             stable = true;
@@ -73,6 +84,49 @@ pub fn format_source(source: &str, options: &FormatOptions) -> FormatResult {
     }
 }
 
+/// The tokens of `source`, and whether a space precedes each of them on the same line.
+pub(crate) fn spaced_tokens(source: &str, options: &FormatOptions) -> (Vec<Token>, Vec<bool>) {
+    let mut tokens = lex(source).tokens;
+    Syntax::parse(source).annotate(source, &mut tokens);
+    let spaces = Layout::new(source, &tokens, options, false).space_before;
+    (tokens, spaces)
+}
+
+/// Lay out the lines of an expression that starts at `column`, in a statement indented by
+/// `indent` columns. The author's line breaks are kept.
+pub(crate) fn lay_out_expression(
+    code: &str,
+    indent: i32,
+    column: i32,
+    options: &FormatOptions,
+) -> String {
+    let mut options = options.clone();
+    options.wrap.enabled = false;
+    // The line break keeps a trailing `//` comment away from the semicolon.
+    let source = format!("_ = {code}\n;");
+    let mut tokens = lex(&source).tokens;
+    Syntax::parse(&source).annotate(&source, &mut tokens);
+    let layout = Layout::new(&source, &tokens, &options, true);
+    let mut emitter = Emitter::new(&source, &tokens, &options, &layout);
+    emitter.stack.push(Frame {
+        open_indent: indent,
+        content_indent: indent,
+        kind: BraceKind::Block,
+        case_indent: None,
+        seq: 0,
+    });
+    emitter.anchor = Some(Anchor {
+        token: 2,
+        column,
+        offset: 0,
+    });
+    for i in 0..tokens.len() - 1 {
+        emitter.emit_token(i);
+    }
+    let start = emitter.anchor.map_or(0, |anchor| anchor.offset);
+    emitter.out[start..].replace(SEPARATOR, detect_eol(code).unwrap_or("\n"))
+}
+
 /// One formatting pass.
 fn format_once(source: &str, options: &FormatOptions) -> FormatResult {
     let mut lexed = lex(source);
@@ -95,7 +149,7 @@ fn format_once(source: &str, options: &FormatOptions) -> FormatResult {
         };
     }
 
-    let layout = Layout::new(source, &lexed.tokens, options);
+    let layout = Layout::new(source, &lexed.tokens, options, false);
     let mut emitter = Emitter::new(source, &lexed.tokens, options, &layout);
     emitter.run();
 
@@ -115,6 +169,9 @@ struct Layout {
     /// For every opening brace, whether the block was written on a single line and should
     /// stay that way.
     brace_inline: Vec<bool>,
+    /// For an opening brace, whether its one-line initializer moves below the expression it
+    /// belongs to because the two do not fit on one line.
+    moved_brace: Vec<bool>,
     /// Whether the token sits inside (or closes) an inline block.
     inside_inline: Vec<bool>,
     /// Whether the token belongs to a construct whose written line breaks are being
@@ -129,8 +186,6 @@ struct Layout {
     generic_close: Vec<bool>,
     /// `true` for a token that may start a wrapped continuation line.
     wrap_candidate: Vec<bool>,
-    /// Binary operators in a chain whose source already spans lines.
-    multiline_binary: Vec<bool>,
     /// For every `(`/`[`/`{`, the matching closer (and the reverse for closers).
     match_close: Vec<usize>,
     /// Innermost enclosing `(`, `[` or `{` for every token (`usize::MAX` at top level).
@@ -147,12 +202,16 @@ struct Layout {
     /// (assignment value, `return`/`throw` value, expression body, control condition or
     /// ternary branch); `usize::MAX` outside such an expression.
     expr_owner: Vec<usize>,
+    /// Expressions whose continuation lines are laid out as a unit.
+    expressions: Expressions,
     /// Whether a space precedes each token; mirrors `space_between`, index 0 is `false`.
     space_before: Vec<bool>,
 }
 
 impl Layout {
-    fn new(source: &str, tokens: &[Token], options: &FormatOptions) -> Self {
+    /// `in_hole`: the code stands in an interpolation hole, where one-line lambda bodies
+    /// are never expanded.
+    fn new(source: &str, tokens: &[Token], options: &FormatOptions, in_hole: bool) -> Self {
         let n = tokens.len();
         let mut brace_match = vec![usize::MAX; n];
         let mut brace_inline = vec![false; n];
@@ -217,7 +276,18 @@ impl Layout {
                 // lambda bodies on one line, but always expands type, namespace,
                 // method and control-flow blocks.
                 let eligible = match kind {
-                    BraceKind::Initializer | BraceKind::Pattern => true,
+                    // A pattern whose braces were moved below its type is expanded.
+                    BraceKind::Pattern => {
+                        tokens[open].gap.newlines == 0
+                            || open == 0
+                            || !matches!(tokens[open - 1].kind, TokenKind::Ident)
+                    }
+                    // `with` on a line of its own expands its braces.
+                    BraceKind::Initializer => {
+                        open == 0
+                            || tokens[open - 1].text(source) != "with"
+                            || tokens[open - 1].gap.newlines == 0
+                    }
                     // A kept switch-expression arrangement may stay on one line; otherwise
                     // the arms are always expanded.
                     BraceKind::SwitchExpression => options.keep.switch_expression_arrangement,
@@ -230,11 +300,11 @@ impl Layout {
                     // arrangement` ask for the author's arrangement to survive.
                     BraceKind::EnumBody => options.keep.enum_arrangement,
                     BraceKind::Block => {
-                        matches!(
-                            owner,
-                            BraceOwner::Accessor | BraceOwner::Lambda | BraceOwner::AnonymousMethod
-                        ) || (owner == BraceOwner::Control
-                            && options.keep.embedded_block_arrangement)
+                        matches!(owner, BraceOwner::Accessor | BraceOwner::AnonymousMethod)
+                            || (owner == BraceOwner::Lambda
+                                && (in_hole || block_is_simple(source, tokens, open, close)))
+                            || (owner == BraceOwner::Control
+                                && options.keep.embedded_block_arrangement)
                     }
                     _ => false,
                 };
@@ -277,7 +347,9 @@ impl Layout {
                 BraceKind::AccessorList => {
                     let (bodyless, simple) =
                         accessor_list_flags(source, tokens, open, close, &brace_match);
-                    brace_inline[open] = (bodyless || simple)
+                    // A comment between the accessors expands the list.
+                    brace_inline[open] = range_has_no_trivia(tokens, open, close)
+                        && (bodyless || simple)
                         && ((bodyless && place.abstract_accessorholder_on_single_line)
                             || (simple && place.simple_accessorholder_on_single_line));
                 }
@@ -388,8 +460,14 @@ impl Layout {
         } else {
             None
         };
+        let mut moved_brace = vec![false; n];
+        // End of the last initializer that moved; the ones inside it move along.
+        let mut moved_until = 0;
         for open in 0..n {
-            if !brace_inline[open] || tokens[open].ast.brace != BraceKind::Initializer {
+            if !brace_inline[open]
+                || tokens[open].ast.brace != BraceKind::Initializer
+                || open < moved_until
+            {
                 continue;
             }
             let close = brace_match[open];
@@ -404,7 +482,24 @@ impl Layout {
                     .wrap
                     .max_initializer_elements_on_line
                     .is_some_and(|max| top_level_elements(source, tokens, open, close) > max);
-            if overflows || limited {
+            // An initializer that fits below its expression moves there in one piece.
+            let creates_named = open > 0 && tokens[open - 1].text(source) != "new";
+            moved_brace[open] = overflows
+                && !limited
+                && tokens[open].gap.newlines == 0
+                && tokens[open - 1].text(source) != "]"
+                && (creates_named || inside_lambda_argument(source, tokens, open))
+                && reflow_limit.is_some_and(|limit| {
+                    let width = tokens[close].end - tokens[open].start + 1;
+                    line_indentation(source, tokens[open].start)
+                        + options.continuation_indent_size
+                        + width
+                        <= limit
+                });
+            if moved_brace[open] {
+                moved_until = close;
+            }
+            if (overflows && !moved_brace[open]) || limited {
                 brace_inline[open] = false;
             }
             if limited {
@@ -469,6 +564,20 @@ impl Layout {
             }
         }
 
+        let expressions = expr::read(
+            source,
+            tokens,
+            options.wrap.before_ternary_opsigns,
+            &generic_open,
+            &generic_close,
+            |i| {
+                let text = tokens[i].text(source);
+                is_binary_op(source, tokens, i)
+                    && !is_assignment_operator(text)
+                    && tokens[i - 1].text(source) != "operator"
+            },
+        );
+
         let mut wrap_candidate = vec![false; n];
         for i in 1..n {
             let token = &tokens[i];
@@ -527,8 +636,14 @@ impl Layout {
             let before_ternary =
                 options.wrap.before_ternary_opsigns && token.ast.operator == OperatorKind::Ternary;
             let before_arrow = options.wrap.before_arrow_with_expressions && ct == "=>";
-            let before_member =
-                matches!(ct, "." | "?." | "->") && options.wrap.chained_method_calls;
+            // The `=>` of a switch arm never starts a line.
+            let before_arrow = before_arrow && !token.ast.has(flags::SWITCH_EXPRESSION)
+                || before_arrow && token.ast.has(flags::LAMBDA);
+            // The operators of a pattern (`is A or B`) fill the line.
+            let before_pattern = matches!(ct, "or" | "and") && token.ast.pattern_operator;
+            let before_member = matches!(ct, "." | "?." | "->")
+                && options.wrap.chained_method_calls
+                && !expressions.head_dot[i];
             let after_dot =
                 options.wrap.after_dot_in_method_calls && matches!(pt, "." | "?." | "->");
             // Whether the break happens before or after the colon depends on the current
@@ -557,6 +672,7 @@ impl Layout {
                 || before_ternary
                 || before_arrow
                 || before_member
+                || before_pattern
                 || after_dot
                 || before_extends
                 || after_extends
@@ -599,6 +715,8 @@ impl Layout {
         let mut decl_owner = vec![usize::MAX; n];
         let mut base_cur = usize::MAX;
         let mut decl_cur = usize::MAX;
+        // Declarations around the open parentheses and brackets.
+        let mut outer_decls: Vec<usize> = Vec::new();
         for i in 0..n {
             let text = tokens[i].text(source);
             match text {
@@ -606,8 +724,11 @@ impl Layout {
                     base_cur = usize::MAX;
                     decl_cur = usize::MAX;
                 }
-                "(" => decl_cur = usize::MAX,
-                ")" | "]" => decl_cur = usize::MAX,
+                "(" | "[" => {
+                    outer_decls.push(decl_cur);
+                    decl_cur = usize::MAX;
+                }
+                ")" | "]" => decl_cur = outer_decls.pop().unwrap_or(usize::MAX),
                 _ => {}
             }
             if text == ":" && tokens[i].ast.colon == ColonKind::BaseList {
@@ -652,30 +773,17 @@ impl Layout {
             }
         }
 
-        let mut multiline_binary = vec![false; n];
-        if options.wrap.enabled && options.wrap.chained_binary_expressions == WrapStyle::ChopIfLong
-        {
-            let line_breaks: Vec<usize> = source.match_indices('\n').map(|(i, _)| i).collect();
-            for (i, token) in tokens.iter().enumerate() {
-                if let Some((start, end)) = token.ast.binary_chain {
-                    let index = line_breaks.partition_point(|&position| position < start);
-                    multiline_binary[i] = line_breaks
-                        .get(index)
-                        .is_some_and(|&position| position < end);
-                }
-            }
-        }
-
         let mut layout = Self {
+            expressions,
             brace_match,
             brace_inline,
+            moved_brace,
             inside_inline,
             collapsed,
             paren_tight,
             generic_open,
             generic_close,
             wrap_candidate,
-            multiline_binary,
             match_close,
             enclosing_open,
             inside_generics,
@@ -724,23 +832,31 @@ fn token_kind_is_where_clause(tokens: &[Token], source: &str, i: usize) -> bool 
     tokens[i].text(source) == "where" && tokens[i].ast.has(flags::CONSTRAINT)
 }
 
-/// Whether the block `open..close` holds at most one simple statement: no comments, no
-/// directives and no nested blocks.
+/// Whether the block `open..close` holds at most one simple statement (an expression or a
+/// control transfer) on a single line: no comments, no directives and no nested blocks.
 fn block_is_simple(source: &str, tokens: &[Token], open: usize, close: usize) -> bool {
+    let simple = match tokens[open + 1].ast.stmt_start {
+        // `Other` is an empty statement or a local function.
+        StmtKind::Other => tokens[open + 1].text(source) == ";",
+        StmtKind::Expression | StmtKind::None => true,
+        kind => kind.is_control_transfer(),
+    };
+    if !simple {
+        return false;
+    }
     let mut statements = 0usize;
     let mut depth = 0i32;
     for token in &tokens[open + 1..close] {
         if token.kind.is_comment() || token.kind == TokenKind::Directive {
             return false;
         }
-        if depth > 0 && token.gap.newlines > 0 {
+        if token.start > tokens[open + 1].start && token.gap.newlines > 0 {
             return false;
         }
         match token.text(source) {
-            "{" => return false,
             ";" if depth == 0 => statements += 1,
-            "(" | "[" => depth += 1,
-            ")" | "]" => depth -= 1,
+            "(" | "[" | "?[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
             _ => {}
         }
     }
@@ -810,6 +926,20 @@ fn single_line_width(source: &str, tokens: &[Token], open: usize, close: usize) 
         });
     let span = tokens[close].end.saturating_sub(tokens[open].start);
     prefix + span
+}
+
+/// Width of the indentation of the line that contains byte `at`.
+fn line_indentation(source: &str, at: usize) -> usize {
+    let start = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    source[start..]
+        .bytes()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count()
+}
+
+/// Whether the `new { … }` whose brace is at `open` is the body of a lambda.
+fn inside_lambda_argument(source: &str, tokens: &[Token], open: usize) -> bool {
+    open >= 2 && tokens[open - 2].text(source) == "=>"
 }
 
 /// Whether `open..=close` would stay within `limit` columns when written on one line.
@@ -887,6 +1017,14 @@ fn accessor_list_is_auto(source: &str, tokens: &[Token], open: usize, close: usi
     tokens[open + 1..close]
         .iter()
         .all(|token| !matches!(token.text(source), "{" | "=>"))
+}
+
+/// The name of a preprocessor directive (`region` for `# region Name`), empty for any other
+/// token.
+fn directive_name(text: &str) -> &str {
+    text.strip_prefix('#')
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or("")
 }
 
 /// Assignment-like operators that end a prefix when wrapped after.
@@ -973,7 +1111,9 @@ fn generic_close_ahead(source: &str, tokens: &[Token], i: usize) -> bool {
                 }
                 group -= 1;
             }
-            ";" | "&&" | "||" | "=" | "=>" | "{" | "}" if group == 0 => return false,
+            ";" | "&&" | "||" | "=" | "=>" | "{" | "}" | "+" | "-" | "/" | ":" if group == 0 => {
+                return false;
+            }
             _ => {}
         }
     }
@@ -986,6 +1126,18 @@ struct Emitter<'a> {
     tokens: &'a [Token],
     options: &'a FormatOptions,
     layout: &'a Layout,
+    /// Index of the first expression that has not started yet.
+    next_frame: usize,
+    /// Expressions the current token is part of, innermost last.
+    open_frames: Vec<OpenFrame>,
+    /// Number of line breaks emitted so far.
+    line: u32,
+    /// Line and column of the last value written behind an `=`.
+    value_start: Option<(u32, i32)>,
+    /// Column each open type argument list is indented from.
+    angle_indents: Vec<i32>,
+    /// Token that started the current line.
+    line_start: Option<usize>,
     out: String,
     stack: Vec<Frame>,
     /// Line indents of the open `(`/`[` delimiters, newest last.
@@ -1008,12 +1160,13 @@ struct Emitter<'a> {
     base_align: std::collections::HashMap<usize, i32>,
     /// Base-list colon whose first entry starts at the next emitted token.
     pending_base: Option<usize>,
+    /// Column that continuations of the current line grow from. Differs from its
+    /// indentation once the line closes a delimiter that was opened on an earlier one.
+    logical_column: i32,
     /// Visual column of the current line's indentation.
     cur_line_column: i32,
     /// Indent of the line that opened the most recently closed `(`/`]`.
     last_closed_paren_indent: Option<i32>,
-    /// The current line started at a preserved (source-aligned) continuation column.
-    preserved_line: bool,
     /// Indentation of the last emitted code line (directives excluded), in columns.
     last_code_indent: i32,
     /// Column of the last emitted code line's indentation (directives excluded).
@@ -1039,6 +1192,16 @@ struct Emitter<'a> {
     decl_chop: Vec<Option<bool>>,
     /// Extra spaces to insert before a token for tabular alignment (`int_align_*`).
     align_pad: Vec<i32>,
+    /// Set when laying out an expression that stands elsewhere than its scratch code.
+    anchor: Option<Anchor>,
+}
+
+/// Places a token at a column that does not follow from the text before it.
+struct Anchor {
+    token: usize,
+    column: i32,
+    /// Where the token starts in the output, once it is written.
+    offset: usize,
 }
 
 /// Kinds of tabular alignment slot.
@@ -1075,8 +1238,36 @@ struct ParenFrame {
     indent: i32,
     /// Visual column just after the delimiter.
     content_column: i32,
+    /// Line the delimiter was written on.
+    line: u32,
     kind: ParenKind,
     seq: u32,
+}
+
+/// An expression that has started but not ended yet.
+#[derive(Clone, Copy, Debug)]
+struct OpenFrame {
+    start: usize,
+    /// Token after the expression.
+    end: usize,
+    /// The delimiter the expression sits in.
+    level: usize,
+    kind: FrameKind,
+    broken: bool,
+    /// Its first token started a line.
+    starts_line: bool,
+    /// The `:` branch of another conditional, on the line of that `:`.
+    rung: bool,
+    /// A chain starting with a parenthesised operand on its own element line.
+    flush: bool,
+    /// Column its continuation lines are indented from.
+    base: i32,
+    /// Column the operands of a chain are indented from.
+    operands: i32,
+    /// Column of its first token.
+    column: i32,
+    /// Line its first token was written on.
+    line: u32,
 }
 
 /// Wrapping policy for a comma-separated list.
@@ -1104,6 +1295,12 @@ impl<'a> Emitter<'a> {
             tokens,
             options,
             layout,
+            next_frame: 0,
+            open_frames: Vec::new(),
+            line: 0,
+            line_start: None,
+            angle_indents: Vec::new(),
+            value_start: None,
             out: String::with_capacity(src.len() + src.len() / 8),
             stack: Vec::new(),
             paren_stack: Vec::new(),
@@ -1116,9 +1313,9 @@ impl<'a> Emitter<'a> {
             pending_align: None,
             base_align: std::collections::HashMap::new(),
             pending_base: None,
+            logical_column: 0,
             cur_line_column: 0,
             last_closed_paren_indent: None,
-            preserved_line: false,
             last_code_indent: 0,
             last_code_column: 0,
             continuation_active: false,
@@ -1131,6 +1328,7 @@ impl<'a> Emitter<'a> {
             base_colon_break: vec![false; tokens.len()],
             decl_chop: vec![None; tokens.len()],
             align_pad: vec![0; tokens.len()],
+            anchor: None,
         }
     }
 
@@ -1358,6 +1556,9 @@ impl<'a> Emitter<'a> {
     fn emit_token(&mut self, i: usize) {
         let token = &self.tokens[i];
         let text = token.text(self.src);
+        while self.open_frames.last().is_some_and(|frame| frame.end <= i) {
+            self.open_frames.pop();
+        }
         let is_close = text == "}";
         let inline_close = is_close && self.layout.inline_close(i);
         let popped = if is_close && !inline_close {
@@ -1371,28 +1572,50 @@ impl<'a> Emitter<'a> {
             && self.options.wrap.enabled
             && self.options.wrap.chained_binary_expressions == WrapStyle::ChopIfLong
             && if self.options.wrap.before_binary_opsign {
-                self.layout.multiline_binary[i]
+                self.layout.expressions.multiline_binary[i]
             } else {
-                self.layout.multiline_binary[i - 1]
+                self.layout.expressions.multiline_binary[i - 1]
             };
         let wrapped =
             newlines == 0 && i > 0 && !self.at_line_start && (binary_wrap || self.should_wrap(i));
         if wrapped {
             newlines = 1;
         }
+        let mut closed_earlier_line = false;
         let closing_paren_indent = if matches!(text, ")" | "]") {
-            let indent = self.paren_stack.pop().map(|frame| frame.indent);
-            self.last_closed_paren_indent = indent;
-            indent
+            let open = self.layout.match_close[i];
+            let header = text == ")"
+                && open != usize::MAX
+                && (self.tokens[open].ast.paren == ParenKind::For
+                    || expr::is_statement_header(self.src, self.tokens, open));
+            let tuple_type = open != usize::MAX && self.tokens[open].ast.tuple_type;
+            let frame = self.paren_stack.pop();
+            if let Some(frame) = frame
+                && frame.line != self.line
+            {
+                // What follows the closer continues the line that opened the delimiter.
+                self.logical_column = if tuple_type {
+                    frame.indent + self.indent_unit_columns()
+                } else {
+                    frame.indent
+                };
+                closed_earlier_line = true;
+            }
+            self.last_closed_paren_indent = frame.map(|frame| frame.indent);
+            frame.map(|frame| {
+                if header {
+                    // The header of a statement closes below its opening parenthesis.
+                    frame.content_column - 1
+                } else if tuple_type {
+                    frame.indent + self.indent_unit_columns()
+                } else {
+                    frame.indent
+                }
+            })
         } else {
             None
         };
         let indent = self.line_indent(i, newlines, popped, wrapped, closing_paren_indent);
-        let preserved = if newlines > 0 && !wrapped {
-            self.preserved_continuation_column(i)
-        } else {
-            None
-        };
 
         // The token that opens an aligned expression: where it lands is only known after
         // the line break and indentation are written.
@@ -1406,11 +1629,17 @@ impl<'a> Emitter<'a> {
             self.base_align.insert(colon, column);
         }
 
+        // Blank lines between the lines of an expression in a hole are dropped.
+        if self.anchor.is_some() && self.stack.len() == 1 {
+            newlines = newlines.min(1);
+        }
+
         if i > 0 {
             if newlines > 0 {
                 for _ in 0..newlines {
                     self.out.push(SEPARATOR);
                 }
+                self.line += newlines;
                 self.at_line_start = true;
             } else if !self.at_line_start {
                 let space = self.should_space(i);
@@ -1427,15 +1656,14 @@ impl<'a> Emitter<'a> {
         }
 
         if newlines > 0 || i == 0 {
-            let code_column = if let Some(column) = preserved {
-                self.write_indent_columns(column);
-                self.preserved_line = true;
-                column
-            } else {
-                self.write_indent(indent);
-                self.preserved_line = false;
-                indent
-            };
+            if token.kind != TokenKind::Directive {
+                self.line_start = Some(i);
+            }
+            let code_column = indent;
+            self.write_indent(indent);
+            if !closed_earlier_line && token.kind != TokenKind::Directive {
+                self.logical_column = indent;
+            }
             if token.kind == TokenKind::Directive {
                 // Directives are emitted at column zero but must not disturb the alignment
                 // used by the following code line.
@@ -1453,9 +1681,14 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        if let Some(anchor) = &mut self.anchor
+            && anchor.token == i
+        {
+            self.line_len = usize::try_from(anchor.column).unwrap_or(0);
+            anchor.offset = self.out.len();
+        }
+
         if let Some(owner) = pending_align {
-            // A `preserved` column is the line's own start, so it serves as both the
-            // alignment anchor and the line indent the continuations grow from.
             let column = if newlines > 0 {
                 self.cur_line_column
             } else {
@@ -1463,6 +1696,12 @@ impl<'a> Emitter<'a> {
             };
             self.expr_align.insert(owner, column);
             self.expr_indent.insert(owner, self.cur_line_column);
+        }
+
+        self.open_expression_frames(i, newlines > 0);
+        if i > 0 && self.tokens[i - 1].text(self.src) == "=" {
+            let column = i32::try_from(self.line_len).unwrap_or(i32::MAX);
+            self.value_start = Some((self.line, column));
         }
 
         if text == ":" && token.ast.colon == ColonKind::BaseList {
@@ -1479,7 +1718,15 @@ impl<'a> Emitter<'a> {
         let raw = token.text(self.src);
         let reindented;
         let text = if token.kind == TokenKind::String && raw.contains('\n') {
-            reindented = self.reindent_raw_string(raw);
+            reindented = lay_out_holes(
+                &self.reindent_raw_string(raw),
+                self.written_line_indent(),
+                i32::try_from(self.line_len).unwrap_or(i32::MAX),
+                self.options,
+            );
+            reindented.as_str()
+        } else if token.kind == TokenKind::BlockComment && raw.contains('\n') {
+            reindented = self.reindent_block_comment(token);
             reindented.as_str()
         } else {
             raw
@@ -1532,31 +1779,196 @@ impl<'a> Emitter<'a> {
             });
         }
 
-        if matches!(text, "(" | "[") {
-            let parent = self.layout.enclosing_open[i];
-            let lambda_body_call = token.ast.paren == ParenKind::ArgumentList
-                && parent != usize::MAX
-                && self.tokens[parent].ast.paren == ParenKind::ArgumentList
-                && self
-                    .paren_stack
-                    .last()
-                    .is_some_and(|frame| frame.indent == self.cur_line_column)
-                && (parent + 1..i).any(|j| {
-                    self.layout.enclosing_open[j] == parent && self.tokens[j].text(self.src) == "=>"
-                });
+        if self.layout.generic_open[i] {
+            self.angle_indents.push(self.effective_indent(i));
+        } else if self.layout.generic_close[i] {
+            let open = self.angle_indents.len().saturating_sub(text.len());
+            self.angle_indents.truncate(open);
+        }
+        if matches!(text, "(" | "[" | "?[") {
+            let base = self.effective_indent(i);
+            let lambda_body_call = (token.ast.paren == ParenKind::ArgumentList
+                || token.ast.bracket == BracketKind::ElementAccess)
+                && self.opens_in_lambda_body(i, base);
             self.seq += 1;
             self.paren_stack.push(ParenFrame {
-                indent: self.cur_line_column
-                    + if lambda_body_call {
+                indent: base
+                    + if lambda_body_call || self.heads_broken_lambda(i) {
                         self.wrap_columns()
                     } else {
                         0
                     },
                 content_column: i32::try_from(self.line_len).unwrap_or(i32::MAX),
+                line: self.line,
                 kind: token.ast.paren,
                 seq: self.seq,
             });
         }
+    }
+
+    /// Whether the `(` at `i` opens the parameters of a lambda whose expression body starts
+    /// on the next line.
+    fn heads_broken_lambda(&self, i: usize) -> bool {
+        let close = self.layout.match_close[i];
+        self.tokens[i].ast.lambda_parameter_list
+            && close != usize::MAX
+            && self.tokens.get(close + 2).is_some_and(|body| {
+                self.tokens[close + 1].text(self.src) == "=>"
+                    && body.gap.newlines > 0
+                    && !matches!(body.text(self.src), "{" | "[")
+            })
+    }
+
+    /// Whether the call whose `(` is at `i` is the body of a lambda that starts behind the
+    /// parenthesis of another call on the same line. `base` is the indent both share.
+    fn opens_in_lambda_body(&self, i: usize, base: i32) -> bool {
+        let mut parent = self.layout.enclosing_open[i];
+        let mut frames = self.paren_stack.iter().rev();
+        let mut inner = i;
+        while parent != usize::MAX {
+            let Some(frame) = frames.next() else {
+                return false;
+            };
+            if frame.indent != base {
+                return false;
+            }
+            let in_lambda = (parent + 1..inner).any(|j| {
+                self.layout.enclosing_open[j] == parent && self.tokens[j].text(self.src) == "=>"
+            });
+            match self.tokens[parent].ast.paren {
+                ParenKind::ArgumentList => return in_lambda,
+                // Grouping parentheses around the body are part of it.
+                ParenKind::Parenthesized | ParenKind::Cast if !in_lambda => {}
+                _ => return false,
+            }
+            inner = parent;
+            parent = self.layout.enclosing_open[parent];
+        }
+        false
+    }
+
+    /// Column the continuation lines of a construct starting at token `i`, which is about to
+    /// be or was just written, are indented from.
+    fn effective_indent(&self, i: usize) -> i32 {
+        for frame in self.open_frames.iter().rev() {
+            if frame.kind == FrameKind::Tuple && frame.start == i {
+                // The parenthesis of a tuple is not part of its content.
+                continue;
+            }
+            if frame.kind == FrameKind::Chain {
+                // The arguments of a call belong to its chain, wherever the chain started.
+                if frame.level == self.layout.enclosing_open[i]
+                    || (frame.broken && frame.line == self.line)
+                {
+                    return frame.operands;
+                }
+                continue;
+            }
+            if frame.line != self.line {
+                break;
+            }
+            match frame.kind {
+                FrameKind::Header | FrameKind::Binary => return frame.column,
+                FrameKind::Tuple if frame.broken => return frame.base + self.wrap_columns(),
+                _ => {}
+            }
+        }
+        // A constraint clause is indented from its declaration, and so is what follows it.
+        if self
+            .line_start
+            .is_some_and(|start| token_kind_is_where_clause(self.tokens, self.src, start))
+            && !self.tokens[i].ast.has(flags::CONSTRAINT)
+        {
+            return self.stack.last().map_or(0, |frame| frame.content_indent);
+        }
+        self.logical_column
+    }
+
+    /// Column of the dots of a broken call chain.
+    fn chain_indent(&self, frame: &OpenFrame) -> i32 {
+        // ReSharper keeps `(await X())` and the dots below it flush inside a list.
+        if frame.flush {
+            frame.base
+        } else {
+            frame.base + self.wrap_columns()
+        }
+    }
+
+    /// Column of a `?` or `:` that starts a line.
+    fn conditional_indent(&self, frame: &OpenFrame) -> i32 {
+        // In a ladder that keeps each `?` next to its condition, every `:` lines up with the
+        // first one, or with the ladder itself when that starts a line.
+        if !frame.broken && (frame.starts_line || frame.rung) {
+            frame.base
+        } else {
+            frame.base + self.wrap_columns()
+        }
+    }
+
+    /// Record the expressions that start at token `i`, which is about to be written.
+    fn open_expression_frames(&mut self, i: usize, starts_line: bool) {
+        let layout = self.layout;
+        while let Some(frame) = layout.expressions.frames.get(self.next_frame) {
+            if frame.start > i {
+                break;
+            }
+            self.next_frame += 1;
+            let prev = self.prev_code(i);
+            let prev_colon = prev.map_or(ColonKind::None, |prev| self.tokens[prev].ast.colon);
+            // `name:` in front of an argument does not count.
+            let starts_line = starts_line
+                || (prev_colon == ColonKind::NamedArgument
+                    && prev
+                        .and_then(|colon| self.prev_code(colon))
+                        .is_some_and(|name| self.line_start == Some(name)));
+            let base = self.effective_indent(i);
+            let mut open = OpenFrame {
+                start: frame.start,
+                end: frame.end,
+                level: self.layout.enclosing_open[i],
+                kind: frame.kind,
+                broken: frame.broken,
+                starts_line,
+                rung: prev_colon == ColonKind::Ternary && self.line_start == prev,
+                flush: (starts_line
+                    || prev.is_some_and(|prev| match self.tokens[prev].text(self.src) {
+                        ".." => self.line_start == Some(prev),
+                        "in" => true,
+                        _ => false,
+                    }))
+                    && self.tokens[i].text(self.src) == "("
+                    && prev.is_some_and(|prev| {
+                        matches!(
+                            self.tokens[prev].text(self.src),
+                            "(" | "[" | "," | ".." | "in"
+                        )
+                    }),
+                base,
+                operands: base,
+                column: i32::try_from(self.line_len).unwrap_or(i32::MAX),
+                line: self.line,
+            };
+            if open.kind == FrameKind::Chain && open.broken {
+                open.operands = self.chain_indent(&open);
+            }
+            self.open_frames.push(open);
+        }
+        // A dot that starts a line carries the operands after it.
+        if starts_line
+            && matches!(self.tokens[i].text(self.src), "." | "?." | "?[" | "with")
+            && let Some(frame) = self.open_frames.last_mut()
+            && frame.kind == FrameKind::Chain
+        {
+            frame.operands = self.cur_line_column;
+        }
+    }
+
+    /// Innermost open expression of `kind`.
+    fn open_frame(&self, kind: FrameKind) -> Option<&OpenFrame> {
+        self.open_frames
+            .iter()
+            .rev()
+            .find(|frame| frame.kind == kind)
     }
 
     /// Re-indent a multi-line raw string so its content aligns with the opening quotes.
@@ -1637,17 +2049,49 @@ impl<'a> Emitter<'a> {
         out
     }
 
-    /// Spaces/tabs representing a visual column, honouring the configured indent unit.
-    fn indent_columns(&self, columns: usize) -> String {
-        match self.options.indent_unit() {
-            IndentUnit::Spaces(_) => " ".repeat(columns),
-            IndentUnit::Tabs => {
-                let width = self.options.tab_width.max(1);
-                let tabs = columns / width;
-                let spaces = columns % width;
-                "\t".repeat(tabs) + &" ".repeat(spaces)
-            }
+    /// Indentation of the last line of the output, which may start inside a string literal.
+    fn written_line_indent(&self) -> i32 {
+        let start = self.out.rfind(['\n', SEPARATOR]).map_or(0, |pos| pos + 1);
+        split_margin(&self.out[start..], self.options).0
+    }
+
+    /// A multi-line block comment moves as a whole with the line it starts on.
+    fn reindent_block_comment(&self, token: &Token) -> String {
+        let text = token.text(self.src);
+        if !text.ends_with("*/") {
+            // Unterminated: the rest of the file is not known to be a comment.
+            return text.to_owned();
         }
+        let line_start = self.src[..token.start]
+            .rfind(['\n', '\r'])
+            .map_or(0, |pos| pos + 1);
+        let (written, _) = self.split_margin(&self.src[line_start..]);
+        let shift = self.cur_line_column - written;
+
+        let mut out = String::with_capacity(text.len());
+        for (index, line) in text.split_inclusive('\n').enumerate() {
+            let content = line.trim_end_matches(['\n', '\r']);
+            let terminator = &line[content.len()..];
+            let content = content.trim_end();
+            if index == 0 {
+                out.push_str(content);
+            } else if !content.is_empty() {
+                let (margin, content) = self.split_margin(content);
+                let columns = usize::try_from(margin + shift).unwrap_or(0);
+                out.push_str(&self.indent_columns(columns));
+                out.push_str(content);
+            }
+            out.push_str(terminator);
+        }
+        out
+    }
+
+    fn split_margin<'t>(&self, line: &'t str) -> (i32, &'t str) {
+        split_margin(line, self.options)
+    }
+
+    fn indent_columns(&self, columns: usize) -> String {
+        indent_columns(self.options, columns)
     }
 
     fn write_indent(&mut self, columns: i32) {
@@ -1708,6 +2152,18 @@ impl<'a> Emitter<'a> {
             && self
                 .prev_code(i)
                 .is_some_and(|prev| self.tokens[prev].ast.using_directive)
+        {
+            return 0;
+        }
+        // Neither do the lines of a documentation comment.
+        if pt.starts_with("///") && !pt.starts_with("////") && ct.starts_with("///") {
+            return 0;
+        }
+        // Nor is anything left between `extern alias` and the usings.
+        if self.tokens[i].ast.using_start
+            && self
+                .prev_code(i)
+                .is_some_and(|prev| self.tokens[prev].ast.extern_alias_end)
         {
             return 0;
         }
@@ -1788,12 +2244,10 @@ impl<'a> Emitter<'a> {
             // the surrounding code indent, one level less, or the author's column.
             let text = token.text(self.src);
             let indent = &self.options.indent;
-            let setting = if text.starts_with("#region") || text.starts_with("#endregion") {
+            let name = directive_name(text);
+            let setting = if matches!(name, "region" | "endregion") {
                 indent.preprocessor_region
-            } else if matches!(
-                text.split_whitespace().next().unwrap_or(""),
-                "#if" | "#elif" | "#else" | "#endif"
-            ) {
+            } else if matches!(name, "if" | "elif" | "else" | "endif") {
                 indent.preprocessor_if
             } else {
                 indent.preprocessor_other
@@ -1814,6 +2268,7 @@ impl<'a> Emitter<'a> {
         if self.options.stick_comment
             && token.kind.is_comment()
             && newlines > 0
+            && token.gap.newlines > 0
             && token.gap.tabs == 0
             && token.gap.spaces == 0
         {
@@ -1857,16 +2312,6 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        if newlines > 0
-            && token.text(self.src) == "?"
-            && token.ast.operator == OperatorKind::Ternary
-            && self
-                .paren_stack
-                .last()
-                .is_some_and(|paren| self.stack.last().is_none_or(|frame| paren.seq > frame.seq))
-        {
-            return self.cur_line_column + self.wrap_columns();
-        }
         let mut indent = base;
         // Continuation lines of a binary chain, a call chain or a broken list may align
         // under the expression start (`align_multiline_*`, `outdent_*`).
@@ -1880,6 +2325,20 @@ impl<'a> Emitter<'a> {
             (Some(_), None) => true,
             _ => false,
         };
+        if newlines > 0
+            && token.kind.is_comment()
+            && let Some(next) = self.next_code(i)
+            && (self.is_continuation(next) || self.tokens[next].ast.stmt_parent != StmtKind::None)
+        {
+            // A comment inside an expression or above an unbraced body sits where the code
+            // it precedes goes.
+            return self.line_indent(next, newlines, None, false, None);
+        }
+        if newlines > 0
+            && let Some(column) = self.expression_continuation(i, unit)
+        {
+            return column;
+        }
         if paren_inner
             && newlines > 0
             && !self.is_statement_label(i)
@@ -1901,15 +2360,6 @@ impl<'a> Emitter<'a> {
                     .max(1);
             return open + step;
         }
-        // A collection expression that starts its own line is block-like: the opening `[`
-        // sits at the statement indent and its elements indent one level.
-        if newlines > 0
-            && token.text(self.src) == "["
-            && token.ast.bracket == BracketKind::CollectionExpression
-            && self.collection_multiline(i)
-        {
-            return base;
-        }
         if newlines > 0 && token.text(self.src) == "{" {
             // A block written directly under a `case` label aligns with the label, not with
             // the case contents (ReSharper's switch formatting).
@@ -1925,11 +2375,27 @@ impl<'a> Emitter<'a> {
             }
             // Object/collection/`with` initializers and switch-expression bodies align with
             // the expression's line, which may itself be a continuation.
+            if token.ast.brace == BraceKind::Initializer
+                && self.layout.brace_inline[i]
+                && !self.prev_code(i).is_some_and(|prev| {
+                    matches!(self.tokens[prev].text(self.src), "{" | "," | "(" | "[")
+                })
+            {
+                return self.cur_line_column + self.wrap_columns();
+            }
             if matches!(
                 token.ast.brace,
                 BraceKind::Initializer | BraceKind::SwitchExpression
             ) {
-                return self.cur_line_column;
+                let prev = self.prev_code(i);
+                if prev.is_some_and(|prev| {
+                    matches!(self.tokens[prev].text(self.src), "{" | "," | "(" | "[")
+                }) && !paren_inner
+                {
+                    // The braces are an element of their own.
+                    return base;
+                }
+                return self.block_indent(i);
             }
             // Declaration bodies align with the declaration, even when it ends with a
             // wrapped constraint clause.
@@ -1957,7 +2423,11 @@ impl<'a> Emitter<'a> {
                 ) {
                     // A lambda body inside a broken call argument list indents one level
                     // past the line that opened the call.
-                    if let Some(paren) = self.paren_stack.last() {
+                    let open = self.layout.enclosing_open[i];
+                    if open != usize::MAX
+                        && self.tokens[open].text(self.src) == "("
+                        && let Some(paren) = self.paren_stack.last()
+                    {
                         if matches!(
                             paren.kind,
                             ParenKind::ArgumentList
@@ -1965,7 +2435,16 @@ impl<'a> Emitter<'a> {
                                 | ParenKind::PrimaryConstructorParameterList
                                 | ParenKind::AttributeArguments
                         ) {
-                            return paren.indent + unit;
+                            // Without a break before the `)` the body closes the call and
+                            // lines up with it.
+                            let hugs = self.layout.match_close[i] != usize::MAX
+                                && self.holds_single_lambda(open)
+                                && !self.group_spec(open).is_some_and(|spec| spec.before_rpar);
+                            return if hugs {
+                                paren.indent
+                            } else {
+                                paren.indent + unit
+                            };
                         }
                     }
                     // A head that spans several lines still aligns its body with the line
@@ -2054,12 +2533,188 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        if newlines > 0 && self.is_continuation(i) && self.directive_between_previous_code(i) {
+        if newlines > 0
+            && self.layout.base_owner[i] != usize::MAX
+            && self.is_continuation(i)
+            && self.directive_between_previous_code(i)
+        {
             // Preprocessor directives do not interrupt a declaration: `#else` between two
             // items of a base list must not reset the continuation indent to the body level.
             indent = self.last_code_indent;
         }
         indent
+    }
+
+    /// Column of a line that continues an expression somewhere other than at a list element,
+    /// an operator or a dot.
+    fn expression_continuation(&self, i: usize, unit: i32) -> Option<i32> {
+        let token = &self.tokens[i];
+        let text = token.text(self.src);
+        if self.layout.generic_close[i] {
+            return self.angle_indents.last().copied();
+        }
+        if token.ast.brace == BraceKind::Pattern && text == "{" {
+            return match self
+                .prev_code(i)
+                .map_or("", |prev| self.tokens[prev].text(self.src))
+            {
+                "{" | "," | "(" | "[" | "?[" => None,
+                // An expanded pattern is a block below its test.
+                "is" if !self.layout.brace_inline[i] => Some(self.effective_indent(i)),
+                "is" | "not" | "and" | "or" => self.pattern_indent(),
+                _ => Some(self.effective_indent(i)),
+            };
+        }
+        if text == "," {
+            // A comma alone on its line stays in the list it separates.
+            return self
+                .paren_stack
+                .last()
+                .filter(|_| self.inside_element_list(i))
+                .map(|paren| paren.indent + self.wrap_columns());
+        }
+        if matches!(text, "{" | "}" | ")" | "]") || !self.is_continuation(i) {
+            return None;
+        }
+        if self.layout.inside_generics[i] {
+            return self
+                .angle_indents
+                .last()
+                .map(|indent| indent + self.wrap_columns());
+        }
+        let prev = self.prev_code(i)?;
+        let prev_text = self.tokens[prev].text(self.src);
+        if matches!(prev_text, "(" | "[" | "?[" | "," | ";" | "{" | "}") {
+            return None;
+        }
+        // Declaration clauses and query clauses are indented from their declaration or
+        // statement instead.
+        if token.ast.in_query
+            || self.layout.base_owner[i] != usize::MAX
+            || token_kind_is_where_clause(self.tokens, self.src, i)
+            || token.ast.has(flags::CONSTRAINT)
+            || token.ast.colon == ColonKind::ConstructorInitializer
+            || self.tokens[prev].ast.bracket == BracketKind::Attribute
+            || token.ast.stmt_start != StmtKind::None
+        {
+            return None;
+        }
+        if text == ";" {
+            return None;
+        }
+        if matches!(text, "or" | "and" | "is" | "as") || matches!(prev_text, "or" | "and") {
+            return self.pattern_indent();
+        }
+        if self.layout.expressions.binary_operator[prev]
+            && let Some(frame) = self.open_frame(FrameKind::Binary)
+        {
+            return Some(frame.column);
+        }
+        // What follows a comment line, or the other branch of a directive, lines up with it.
+        if self.line_start.is_some_and(|start| {
+            self.tokens[start].kind.is_comment()
+                || (start > 0
+                    && self.tokens[start - 1].kind == TokenKind::Directive
+                    && self.directive_between_previous_code(i))
+        }) {
+            return Some(self.last_code_column);
+        }
+        if (prev_text == ":" && self.tokens[prev].ast.colon == ColonKind::Ternary
+            || prev_text == "?" && self.tokens[prev].ast.operator == OperatorKind::Ternary)
+            && let Some(frame) = self.open_frame(FrameKind::Conditional)
+        {
+            return Some(self.conditional_indent(frame));
+        }
+        if prev_text == "=>"
+            && let Some(close) = self.line_start
+            && self.tokens[close].text(self.src) == ")"
+            && self.layout.match_close[close] != usize::MAX
+            && self.heads_broken_lambda(self.layout.match_close[close])
+        {
+            // The body lines up with the end of the parameter list.
+            return Some(self.cur_line_column);
+        }
+        let base = self.effective_indent(i);
+        if text == "(" && prev_text == "delegate" {
+            return Some(base);
+        }
+        if text == "["
+            && token.ast.bracket == BracketKind::CollectionExpression
+            && self.collection_multiline(i)
+        {
+            // A collection on its own line is a block, not a continuation.
+            return Some(self.block_indent(i));
+        }
+        if prev_text == ":" && self.tokens[prev].ast.colon == ColonKind::NamedArgument {
+            return Some(base);
+        }
+        let open = self.layout.enclosing_open[i];
+        if prev_text == "="
+            && open != usize::MAX
+            && self.tokens[open].ast.brace == BraceKind::Initializer
+            && self.starts_frame(i, FrameKind::Binary)
+        {
+            return Some(base);
+        }
+        if prev_text == "=" && self.directive_between_previous_code(i) {
+            return Some(base + self.wrap_columns() + unit);
+        }
+        Some(base + self.wrap_columns())
+    }
+
+    /// Column of an `is`, `and` or `or` that starts a line.
+    fn pattern_indent(&self) -> Option<i32> {
+        let mut frames = self.open_frames.iter().rev().peekable();
+        while let Some(frame) = frames.next() {
+            match frame.kind {
+                FrameKind::Binary => return Some(frame.column + self.wrap_columns()),
+                FrameKind::Pattern => {
+                    let header = frames.peek().filter(|outer| {
+                        outer.kind == FrameKind::Header && outer.start == frame.start
+                    });
+                    return Some(match header {
+                        // ReSharper keeps the pattern of an `if` flush with its test, but
+                        // indents the one of an exception filter.
+                        Some(outer) if !self.is_filter(outer.start) => outer.column,
+                        Some(outer) => outer.column + self.wrap_columns(),
+                        None => frame.base + self.wrap_columns(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether the header content starting at token `start` belongs to a `when` filter.
+    fn is_filter(&self, start: usize) -> bool {
+        start >= 2 && self.tokens[start - 2].text(self.src) == "when"
+    }
+
+    /// Whether an expression of `kind` starts at token `i`, which is not written yet.
+    fn starts_frame(&self, i: usize, kind: FrameKind) -> bool {
+        self.layout
+            .expressions
+            .frames
+            .iter()
+            .skip(self.next_frame)
+            .take_while(|frame| frame.start <= i)
+            .any(|frame| frame.start == i && frame.kind == kind)
+    }
+
+    /// Column of a brace or bracket block that belongs to the expression before it.
+    fn block_indent(&self, i: usize) -> i32 {
+        // Behind the parenthesis of a call the block is part of its content.
+        let open = self.layout.enclosing_open[i];
+        if open != usize::MAX
+            && self.tokens[open].text(self.src) == "("
+            && self.tokens[open].ast.paren == ParenKind::ArgumentList
+            && let Some(paren) = self.paren_stack.last()
+            && paren.line == self.line
+        {
+            return paren.indent + self.wrap_columns();
+        }
+        self.effective_indent(i)
     }
 
     /// Key under which the alignment of token `i`'s expression is recorded. Statements use
@@ -2083,6 +2738,39 @@ impl<'a> Emitter<'a> {
         }
         let text = token.text(self.src);
         let options = &self.options.align;
+        if self.layout.expressions.binary_operator[i]
+            && let Some(frame) = self.open_frame(FrameKind::Binary)
+        {
+            let column = if options.multiline_binary_expressions_chain {
+                frame.column
+            } else {
+                frame.base + self.wrap_columns()
+            };
+            return Some(if self.options.indent.outdent_binary_ops {
+                column - i32::try_from(text.chars().count() + 1).unwrap_or(1)
+            } else {
+                column
+            });
+        }
+        if matches!(text, "." | "?." | "with")
+            && let Some(frame) = self.open_frame(FrameKind::Chain)
+        {
+            let column = if options.multiline_calls_chain {
+                frame.column
+            } else {
+                self.chain_indent(frame)
+            };
+            return Some(if self.options.indent.outdent_dots {
+                column - 1
+            } else {
+                column
+            });
+        }
+        if (token.ast.operator == OperatorKind::Ternary || token.ast.colon == ColonKind::Ternary)
+            && let Some(frame) = self.open_frame(FrameKind::Conditional)
+        {
+            return Some(self.conditional_indent(frame));
+        }
         let owner = self.expression_owner(i);
         let expr = owner.and_then(|owner| self.expr_align.get(&owner).copied());
         let stmt = owner
@@ -2093,7 +2781,7 @@ impl<'a> Emitter<'a> {
                     .copied()
             })
             .unwrap_or(base);
-        if token.ast.operator == OperatorKind::Binary {
+        if token.ast.operator == OperatorKind::Binary && !self.layout.generic_close[i] {
             let column = if options.multiline_binary_expressions_chain {
                 expr?
             } else {
@@ -2225,7 +2913,12 @@ impl<'a> Emitter<'a> {
             // Fields and event fields stay on the declaration line unless the attribute
             // list itself is too long to fit.
             AttributePlacement::SameLine => {
-                if too_long {
+                // An event moves below its attributes when it is documented; a field does not.
+                let documented_event = self
+                    .next_code(close)
+                    .is_some_and(|member| self.tokens[member].ast.event_field)
+                    && self.member_has_doc_comment(start);
+                if too_long || documented_event {
                     AttributePlacement::OwnLine
                 } else {
                     AttributePlacement::SameLine
@@ -2367,7 +3060,10 @@ impl<'a> Emitter<'a> {
                 "{" | "(" | "[" => depth += 1,
                 "}" | ")" | "]" => {
                     depth = (depth - 1).max(0);
-                    if depth == 0 && self.tokens[j].text(self.src) == "}" {
+                    if depth == 0
+                        && self.tokens[j].text(self.src) == "}"
+                        && self.tokens[j].ast.brace == BraceKind::AccessorList
+                    {
                         // A property body can be followed by `= initializer;`.
                         let next = self.next_code(j);
                         if next.is_some_and(|n| self.tokens[n].text(self.src) == "=") {
@@ -2406,99 +3102,6 @@ impl<'a> Emitter<'a> {
         false
     }
 
-    /// Existing continuation lines keep the author's column. ReSharper honours these
-    /// alignments when it keeps a line break (binary/boolean operands align under the
-    /// expression start), and recomputing them needs a full alignment engine.
-    fn preserved_continuation_column(&self, i: usize) -> Option<i32> {
-        let token = &self.tokens[i];
-        if token.gap.newlines == 0 || token.kind == TokenKind::Directive {
-            return None;
-        }
-        if self.group_break(i) {
-            return None;
-        }
-        let open = self.layout.enclosing_open[i];
-        if open != usize::MAX && self.tokens[open].ast.bracket == BracketKind::CollectionExpression
-        {
-            return None;
-        }
-        if token.text(self.src) == "?"
-            && token.ast.operator == OperatorKind::Ternary
-            && self
-                .paren_stack
-                .last()
-                .is_some_and(|paren| self.stack.last().is_none_or(|frame| paren.seq > frame.seq))
-        {
-            return None;
-        }
-        if token.text(self.src) == "where" && !self.options.indent.type_constraints {
-            // `indent_type_constraints = false` overrides the author's column.
-            return None;
-        }
-        if self
-            .aligned_continuation(i, self.last_code_indent, self.indent_unit_columns())
-            .is_some()
-        {
-            // Aligned/outdented continuations are computed, not preserved.
-            return None;
-        }
-        if self.options.align.multiline_extends_list {
-            let owner = self.layout.base_owner[i];
-            if owner != usize::MAX && owner != i && self.base_colon_break[owner] {
-                // An aligned base list is recomputed from its first entry.
-                return None;
-            }
-        }
-        if self
-            .paren_stack
-            .last()
-            .is_some_and(|paren| paren.kind == ParenKind::For)
-        {
-            // A broken `for` header aligns under its first token; recompute it.
-            return None;
-        }
-        if token.ast.in_query {
-            // LINQ clauses are indented from the statement, not from `from`.
-            return None;
-        }
-        if self.options.indent.continuous_indent_multiplier > 1
-            && (self.is_continuation(i) || token.ast.stmt_parent != StmtKind::None)
-        {
-            // A non-default `continuous_indent_multiplier` recomputes the column instead of
-            // keeping the author's.
-            return None;
-        }
-        if token.ast.stmt_parent != StmtKind::None && token.ast.stmt_start != StmtKind::None {
-            // A nested statement body is indented from its parent statement, not from the
-            // column the author used.
-            return None;
-        }
-        if token.kind.is_comment() {
-            // A comment inside a continued expression stays where the author put it.
-            if !self
-                .next_code(i)
-                .is_some_and(|next| self.is_continuation(next))
-            {
-                return None;
-            }
-        } else if matches!(
-            token.ast.brace,
-            BraceKind::Pattern | BraceKind::Initializer | BraceKind::SwitchExpression
-        ) {
-            // Braces that belong to an expression (patterns, initializers, switch bodies)
-            // keep the author's column; their contents and closing brace follow from it.
-        } else if !self.is_continuation(i) {
-            return None;
-        }
-        let width = self.options.tab_width.max(1);
-        let columns = token.gap.tabs as usize * width + token.gap.spaces as usize;
-        Some(i32::try_from(columns).unwrap_or(i32::MAX))
-    }
-
-    fn write_indent_columns(&mut self, columns: i32) {
-        self.write_indent(columns);
-    }
-
     /// Whether token `i` should start a wrapped line because the *next* run of tokens
     /// would not fit on the current one.
     fn should_wrap(&self, i: usize) -> bool {
@@ -2514,11 +3117,6 @@ impl<'a> Emitter<'a> {
         // A construct whose written breaks are being removed stays on one line; the
         // collapse pass already checked that it fits.
         if self.layout.collapsed[i] || self.layout.paren_tight[i] {
-            return false;
-        }
-        // Lines that already were continuations of an aligned expression in the source are
-        // left alone; ReSharper keeps their layout.
-        if self.preserved_line {
             return false;
         }
         // `place_type_constraints_on_same_line = false` and
@@ -2553,6 +3151,13 @@ impl<'a> Emitter<'a> {
         if let Some(wrap) = self.rpar_break(i) {
             return wrap;
         }
+        // Outer break points are preferred over the ones inside the value they introduce.
+        if let Some(wrap) = self.value_break(i) {
+            return wrap;
+        }
+        if let Some(wrap) = self.operator_break(i) {
+            return wrap;
+        }
         // ReSharper does not break right after a lambda arrow.
         if i > 0 && self.tokens[i - 1].text(self.src) == "=>" {
             return false;
@@ -2574,6 +3179,7 @@ impl<'a> Emitter<'a> {
             .stack
             .last()
             .is_some_and(|frame| frame.kind == BraceKind::SwitchExpression)
+            && !self.tokens[i].ast.pattern_operator
         {
             return false;
         }
@@ -2585,12 +3191,24 @@ impl<'a> Emitter<'a> {
             return false;
         }
 
+        if matches!(token.text(self.src), "." | "?.")
+            && let Some(end) = self.call_segment_end(i)
+        {
+            // A call moves down together with its arguments.
+            let space = usize::from(self.should_space(i));
+            return self.line_len + space + self.span_width_first_line(i, end) > limit;
+        }
+
         let mut width = usize::from(self.should_space(i));
         let mut j = i;
         while j < self.tokens.len() {
             let current = &self.tokens[j];
             if j > i {
-                if self.layout.wrap_candidate[j] || self.newlines_before(j) > 0 {
+                if (self.layout.wrap_candidate[j]
+                    && !self.layout.expressions.plain_dot[j]
+                    && !self.inside_initializer_element(j))
+                    || self.newlines_before(j) > 0
+                {
                     break;
                 }
                 if self.should_space(j) {
@@ -2610,6 +3228,352 @@ impl<'a> Emitter<'a> {
             j += 1;
         }
         self.line_len + width > limit
+    }
+
+    /// End of the call `.Name(…)` that starts at the dot `i`, when its arguments fit on the
+    /// line it would move to.
+    fn call_segment_end(&self, i: usize) -> Option<usize> {
+        let level = self.layout.enclosing_open[i];
+        let mut j = i + 1;
+        while j < self.tokens.len() && self.layout.enclosing_open[j] == level {
+            match self.tokens[j].text(self.src) {
+                "(" => break,
+                "." | "?." | ";" | "," | ")" | "]" | "}" | "[" | "{" => return None,
+                _ => j += 1,
+            }
+        }
+        let close = *self.layout.match_close.get(j)?;
+        if close == usize::MAX {
+            return None;
+        }
+        let limit = self.wrap_limit()?;
+        let column = self
+            .open_frame(FrameKind::Chain)
+            .map_or(0, |frame| frame.base + self.wrap_columns());
+        let width = self.span_width_first_line(i, close + 1);
+        (usize::try_from(column).unwrap_or(0) + width <= limit).then_some(close + 1)
+    }
+
+    /// End of the value that starts at `start`: the separator or closer after it.
+    fn value_end(&self, start: usize) -> usize {
+        let level = self.layout.enclosing_open[start];
+        let mut j = start;
+        while j < self.tokens.len() {
+            let text = self.tokens[j].text(self.src);
+            if self.layout.enclosing_open[j] == level
+                && !self.layout.inside_generics[j]
+                && matches!(text, ";" | ",")
+            {
+                return j;
+            }
+            if level != usize::MAX && j == self.layout.match_close[level] {
+                return j;
+            }
+            j = match text {
+                "(" | "[" | "?[" | "{" if self.layout.match_close[j] != usize::MAX => {
+                    self.layout.match_close[j] + 1
+                }
+                _ => j + 1,
+            };
+        }
+        self.tokens.len()
+    }
+
+    /// Whether the tokens `from..to` are written on one line and stay there.
+    fn stays_on_one_line(&self, from: usize, to: usize) -> bool {
+        (from..to).all(|j| {
+            let token = &self.tokens[j];
+            let text = token.text(self.src);
+            // The `)` behind a lone lambda may sit on a line of its own.
+            let closes_lambda = text == ")"
+                && self.layout.match_close[j] != usize::MAX
+                && self.holds_single_lambda(self.layout.match_close[j]);
+            (j == from || token.gap.newlines == 0 || closes_lambda)
+                && !text.contains('\n')
+                && !token.is_trivia()
+                && (text != "{" || self.layout.brace_inline[j])
+        })
+    }
+
+    /// Whether a value of `width` columns fits on the continuation line before token `i`.
+    fn fits_below(&self, i: usize, width: usize, limit: usize) -> bool {
+        let column = self.effective_indent(i) + self.wrap_columns();
+        usize::try_from(column).unwrap_or(0) + width <= limit
+    }
+
+    /// Break decision in front of a value: after `=`, before an expression body or lambda
+    /// `=>`, after the `=>` of a switch arm.
+    ///
+    /// ReSharper moves the value down as a whole when it fits there and only breaks inside
+    /// it otherwise. A terminating `;` does not count.
+    fn value_break(&self, i: usize) -> Option<bool> {
+        let wrap = &self.options.wrap;
+        let limit = self.wrap_limit()?;
+        let token = &self.tokens[i];
+        if token.is_trivia() || self.layout.inside_inline[i] || self.layout.inside_generics[i] {
+            return None;
+        }
+        let text = token.text(self.src);
+        let prev = self.prev_code(i)?;
+        if prev + 1 != i {
+            return None;
+        }
+        let prev_text = self.tokens[prev].text(self.src);
+        let space = usize::from(self.layout.space_before[i]);
+        let open = self.layout.enclosing_open[i];
+        let brace = if open == usize::MAX {
+            BraceKind::None
+        } else {
+            self.tokens[open].ast.brace
+        };
+
+        if text == "=>" && brace != BraceKind::SwitchExpression {
+            let body = self.next_code(i)?;
+            if !wrap.before_arrow_with_expressions
+                || matches!(self.tokens[body].text(self.src), "{" | "[")
+            {
+                return None;
+            }
+            let end = self.value_end(i);
+            // An object initializer that moves below its expression does not count.
+            let brace = self.layout.match_close[end - 1];
+            let head_end = if brace != usize::MAX && self.layout.moved_brace[brace] {
+                brace
+            } else {
+                end
+            };
+            if self.line_len + space + self.span_width_first_line(i, head_end) <= limit {
+                return Some(false);
+            }
+            if !self.stays_on_one_line(i, end) {
+                return Some(true);
+            }
+            if !self.fits_below(i, self.span_width(i, end), limit) {
+                // Breaking inside the body is left to its own operators or arguments.
+                return Some(match self.trailing_call(body, end) {
+                    Some(call) => {
+                        self.holds_single_lambda(call)
+                            || self.line_len + space + self.span_width(i, call + 1) > limit
+                    }
+                    None => !(body + 1..end).any(|j| {
+                        self.layout.wrap_candidate[j]
+                            && self.layout.enclosing_open[j] == self.layout.enclosing_open[body]
+                    }),
+                });
+            }
+            if self.tokens[prev].ast.has(flags::LAMBDA) || token.ast.has(flags::LAMBDA) {
+                // Breaking the arguments wins while the call starts well before the margin.
+                // An assigned value is measured from where it would start below its `=`.
+                let shift = match self.value_start {
+                    Some((line, column)) if line == self.line => {
+                        column - self.cur_line_column - self.wrap_columns()
+                    }
+                    _ => 0,
+                };
+                let shift = usize::try_from(shift).unwrap_or(0);
+                return Some(self.trailing_call(body, end).is_none_or(|call| {
+                    self.holds_single_lambda(call)
+                        || self.line_len + space + self.span_width(i, call + 1) - shift
+                            > limit * 3 / 4
+                }));
+            }
+            return Some(true);
+        }
+
+        if prev_text == "return" {
+            // A value that cannot be broken leaves the keyword behind when it is too long.
+            let end = self.value_end(i);
+            let atomic = end == i + 1;
+            return (atomic
+                && token.kind == TokenKind::String
+                && !text.contains('\n')
+                && self.line_len + space + self.span_width(i, end) > limit)
+                .then_some(true);
+        }
+        let arm = prev_text == "=>" && brace == BraceKind::SwitchExpression;
+        let assigned = !wrap.before_eq
+            && prev_text != "=>"
+            && is_assignment_operator(prev_text)
+            && !(brace == BraceKind::Initializer && self.starts_frame(i, FrameKind::Conditional));
+        let body = prev_text == "=>"
+            && !wrap.before_arrow_with_expressions
+            && self.tokens[prev].ast.has(flags::EXPRESSION_BODIED)
+            && !self.tokens[prev].ast.has(flags::LAMBDA);
+        if arm || assigned || body {
+            if matches!(text, "{") {
+                return None;
+            }
+            let end = self.value_end(i);
+            if !self.stays_on_one_line(i, end) {
+                return arm.then_some(false);
+            }
+            // Unlike a `;`, the comma behind a switch arm counts.
+            let comma = self
+                .tokens
+                .get(end)
+                .is_some_and(|token| token.text(self.src) == ",");
+            let width = self.span_width(i, end) + usize::from(comma);
+            if self.line_len + space + width <= limit {
+                return Some(false);
+            }
+            // An object initializer moves below its expression instead.
+            let moves_brace = self.layout.match_close[end - 1] != usize::MAX
+                && self.layout.moved_brace[self.layout.match_close[end - 1]];
+            let breakable = if arm {
+                self.breaks_inside(i, end)
+            } else {
+                (i + 1..end).any(|j| {
+                    (self.layout.wrap_candidate[j] && !self.layout.expressions.plain_dot[j])
+                        || matches!(self.tokens[j].text(self.src), "(" | "[" | "{" | "?")
+                })
+            };
+            // The value of a switch arm only moves when it cannot be broken itself.
+            if !moves_brace
+                && !(arm && breakable)
+                && self.fits_below(i, width, limit)
+                && (!breakable || self.prefers_line_below(i, end, width, limit))
+            {
+                return Some(true);
+            }
+            return (arm || breakable).then_some(false);
+        }
+        None
+    }
+
+    /// Whether the value `start..end` of a switch arm is a list, call, chain or operator
+    /// expression, which ReSharper breaks in place.
+    fn breaks_inside(&self, start: usize, end: usize) -> bool {
+        let level = self.layout.enclosing_open[start];
+        let expressions = &self.layout.expressions;
+        self.trailing_call(start, end).is_some()
+            || self.tokens[start].ast.paren == ParenKind::Tuple
+            || matches!(self.tokens[end - 1].text(self.src), "]" | "}")
+            || (start + 1..end).any(|j| {
+                self.layout.enclosing_open[j] == level
+                    && (expressions.conditional[j].is_some()
+                        || (expressions.binary_operator[j]
+                            && self.tokens[j].ast.operator != OperatorKind::UnaryPrefix
+                            && self.layout.space_before[j])
+                        || (matches!(self.tokens[j].text(self.src), "." | "?.")
+                            && self.layout.wrap_candidate[j]
+                            && !expressions.plain_dot[j]))
+            })
+    }
+
+    /// Whether the breakable value `start..end` moves below its `=` rather than being broken.
+    /// ReSharper weighs both layouts; the thresholds are measured with the CLI.
+    fn prefers_line_below(&self, start: usize, end: usize, width: usize, limit: usize) -> bool {
+        /// Shortest `name =` behind which a conditional moves down.
+        const CONDITIONAL_HEAD: i32 = 17;
+        /// Columns a moved value has to leave free.
+        const MARGIN: usize = 30;
+
+        if self.starts_frame(start, FrameKind::Conditional) {
+            let head = i32::try_from(self.line_len).unwrap_or(i32::MAX) - self.cur_line_column;
+            return head >= CONDITIONAL_HEAD;
+        }
+        let chops_arguments = self.trailing_call(start, end).is_some_and(|call| {
+            self.group_element_count(call) > 1
+                && self
+                    .group_spec(call)
+                    .is_some_and(|spec| spec.style != WrapStyle::WrapIfLong && spec.after_lpar)
+        });
+        if chops_arguments {
+            return width <= limit * 11 / 20;
+        }
+        width + MARGIN <= limit
+    }
+
+    /// The `(` of the call that the expression `start..end` consists of, when its arguments
+    /// come last.
+    fn trailing_call(&self, start: usize, end: usize) -> Option<usize> {
+        let close = end.checked_sub(1)?;
+        let open = self.layout.match_close[close];
+        if self.tokens[close].text(self.src) != ")"
+            || open == usize::MAX
+            || self.tokens[open].ast.paren != ParenKind::ArgumentList
+            || open + 1 == close
+        {
+            return None;
+        }
+        let level = self.layout.enclosing_open[start];
+        (start..open)
+            .all(|j| {
+                self.layout.enclosing_open[j] != level
+                    || !(self.layout.expressions.binary_operator[j]
+                        || self.layout.expressions.conditional[j].is_some())
+            })
+            .then_some(open)
+    }
+
+    /// Break decision before a binary operator or the `?`/`:` of a conditional, for the
+    /// `chop_if_long` styles: the whole expression is broken or none of it.
+    fn operator_break(&self, i: usize) -> Option<bool> {
+        let wrap = &self.options.wrap;
+        let limit = self.wrap_limit()?;
+        if self.layout.inside_inline[i] {
+            return None;
+        }
+        let expressions = &self.layout.expressions;
+        if let Some(colon) = i.checked_sub(1)
+            && self.tokens[colon].text(self.src) == ":"
+            && let Some((_, end, true)) = expressions.conditional[colon]
+            && self.starts_frame(i, FrameKind::Conditional)
+        {
+            // A ladder that does not fit moves its next rung below the colon.
+            let space = usize::from(self.layout.space_before[i]);
+            let comma = self
+                .tokens
+                .get(end)
+                .is_some_and(|token| token.text(self.src) == ",");
+            let width = space + self.span_width(i, end) + usize::from(comma);
+            return Some(self.stays_on_one_line(i, end) && self.line_len + width > limit);
+        }
+        let ternary = if wrap.before_ternary_opsigns {
+            i
+        } else {
+            i.checked_sub(1)?
+        };
+        let (start, end) = if let Some((start, end, ladder)) = expressions.conditional[ternary] {
+            if ladder {
+                return Some(false);
+            }
+            (start, end)
+        } else if wrap.chained_binary_expressions == WrapStyle::ChopIfLong {
+            // The operator that carries the break is this one or the one just written.
+            let operator = if wrap.before_binary_opsign {
+                i
+            } else {
+                i.checked_sub(1)?
+            };
+            if !expressions.binary_operator[operator] {
+                return None;
+            }
+            expressions.binary_chain[operator]
+        } else {
+            return None;
+        };
+        if self.line_start.is_some_and(|line| line > start) {
+            // The expression already spans lines; its own rule breaks the rest.
+            return Some(false);
+        }
+        // The closers behind the expression stay on its last line.
+        let mut end = end;
+        while end < self.tokens.len()
+            && matches!(self.tokens[end].text(self.src), ")" | "]")
+            && self.tokens[end].gap.newlines == 0
+        {
+            end += 1;
+        }
+        if self
+            .tokens
+            .get(end)
+            .is_some_and(|token| token.text(self.src) == ",")
+        {
+            end += 1;
+        }
+        let column = self.line_len.saturating_sub(self.span_width(start, i));
+        Some(column + self.span_width_first_line(start, end) > limit)
     }
 
     /// Whether token `i` sits inside an initializer body but does not start one of its
@@ -2643,6 +3607,10 @@ impl<'a> Emitter<'a> {
 
         if prev.is_trivia() || cur.is_trivia() {
             return false;
+        }
+        if ct == "=>" {
+            // `#else` may put another expression body after a finished one.
+            return true;
         }
         if pt == "{" {
             return false;
@@ -2769,8 +3737,13 @@ impl<'a> Emitter<'a> {
             })
         };
         match token.text(self.src) {
+            "(" if expr::is_statement_header(self.src, self.tokens, open)
+                || (open > 0 && self.tokens[open - 1].text(self.src) == "nameof") =>
+            {
+                None
+            }
             "(" => match token.ast.paren {
-                ParenKind::ArgumentList => spec(
+                ParenKind::ArgumentList | ParenKind::AttributeArguments => spec(
                     wrap.arguments,
                     wrap.max_arguments_on_line,
                     wrap.after_invocation_lpar,
@@ -2785,8 +3758,9 @@ impl<'a> Emitter<'a> {
                 ParenKind::PrimaryConstructorParameterList => spec(
                     wrap.primary_constructor_parameters,
                     wrap.max_primary_constructor_parameters_on_line,
-                    wrap.after_primary_constructor_declaration_lpar,
-                    wrap.before_primary_constructor_declaration_rpar,
+                    wrap.after_primary_constructor_declaration_lpar || wrap.after_declaration_lpar,
+                    wrap.before_primary_constructor_declaration_rpar
+                        || wrap.before_declaration_rpar,
                 ),
                 // A `for` header is chopped at its semicolons, not at commas.
                 ParenKind::For => spec(
@@ -2862,6 +3836,29 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Whether the only argument of the call opened at `open` is a lambda. ReSharper keeps
+    /// its head next to the parenthesis.
+    fn holds_single_lambda(&self, open: usize) -> bool {
+        let close = self.layout.match_close[open];
+        if close == usize::MAX || self.tokens[open].ast.paren != ParenKind::ArgumentList {
+            return false;
+        }
+        let mut lambda = false;
+        for j in open + 1..close {
+            if self.layout.enclosing_open[j] != open || self.layout.inside_generics[j] {
+                continue;
+            }
+            match self.tokens[j].text(self.src) {
+                "," => return false,
+                "=>" => lambda = true,
+                ":" if self.tokens[j].ast.colon == ColonKind::NamedArgument => return false,
+                _ if self.tokens[j].is_trivia() => return false,
+                _ => {}
+            }
+        }
+        lambda
+    }
+
     /// Decide, when the opener has been written, whether this group is chopped.
     fn decide_chop(&mut self, open: usize) {
         let Some(spec) = self.group_spec(open) else {
@@ -2876,36 +3873,25 @@ impl<'a> Emitter<'a> {
                 && self.layout.enclosing_open[j] == open
                 && !self.layout.inside_generics[j]
         });
+        let lambda_only = self.holds_single_lambda(open);
         // A break of the group's *own* elements (a comma or the closing delimiter on its own
         // line, not a break inside a nested construct) means the author already chopped it.
         // The list is chopped when a break sits at one of *its own* separator positions: right
         // after the `(`, after a top-level comma, or before the `)`. A break inside a single
         // element (a lambda body, a nested initializer) is not a chopped list.
-        let mut multiline = false;
-        for j in open + 1..=close {
-            if self.tokens[j].gap.newlines == 0 || self.layout.enclosing_open[j] != open {
-                continue;
-            }
-            let boundary = (j == close
-                && (has_separator
-                    || (self.tokens[open].ast.paren == ParenKind::ArgumentList
-                        && self.next_code(open).is_some_and(|first| first < close)
-                        && !(open + 1..close).any(|k| {
-                            self.layout.enclosing_open[k] == open
-                                && self.tokens[k].text(self.src) == "=>"
-                        }))))
-                || j == open + 1
-                || self.prev_code(j).is_some_and(|prev| {
-                    prev == open
-                        || (self.tokens[prev].text(self.src) == ","
-                            && self.layout.enclosing_open[prev] == open
-                            && !self.layout.inside_generics[prev])
-                });
-            if boundary {
-                multiline = true;
-                break;
-            }
-        }
+        let multiline = !lambda_only
+            && (open + 1..=close).any(|j| {
+                self.tokens[j].gap.newlines > 0
+                    && self.layout.enclosing_open[j] == open
+                    && ((j == close && has_separator)
+                        || j == open + 1
+                        || self.prev_code(j).is_some_and(|prev| {
+                            prev == open
+                                || (self.tokens[prev].text(self.src) == ","
+                                    && self.layout.enclosing_open[prev] == open
+                                    && !self.layout.inside_generics[prev])
+                        }))
+            });
         // Measure how far the list would reach on the opener's line: stop where a line break
         // already exists, otherwise a nested construct that must span lines would make every
         // enclosing list look too long and chop it.
@@ -2922,50 +3908,27 @@ impl<'a> Emitter<'a> {
             .wrap_limit()
             .is_some_and(|limit| self.line_len + width > limit)
             && has_separator;
-        // A multiline nested call expands a multi-argument invocation, or a single
-        // tuple argument containing that call.
-        let tuple_argument = self.next_code(open).is_some_and(|first| {
-            self.tokens[first].ast.paren == ParenKind::Tuple
-                && self.layout.match_close[first] < close
-        });
-        let nested_multiline_call = spec.style == WrapStyle::ChopIfLong
-            && !multiline
-            && !too_long
-            && self.tokens[open].ast.paren == ParenKind::ArgumentList
-            && (has_separator || tuple_argument)
-            && (open + 1..close).any(|j| {
-                if self.tokens[j].text(self.src) != "("
-                    || self.tokens[j].ast.paren != ParenKind::ArgumentList
-                {
-                    return false;
-                }
-                let mut parent = self.layout.enclosing_open[j];
-                while parent != open && parent != usize::MAX {
-                    if self.tokens[parent].text(self.src) == "{" {
-                        return false;
-                    }
-                    parent = self.layout.enclosing_open[parent];
-                }
-                let nested_close = self.layout.match_close[j];
-                nested_close != usize::MAX
-                    && nested_close < close
-                    && (j + 1..=nested_close).any(|k| self.tokens[k].gap.newlines > 0)
+        // An argument list whose content spans lines is chopped even when none of its own
+        // separators is broken. Without a comma that only moves the argument below the `(`.
+        let multiline_argument = spec.style == WrapStyle::ChopIfLong
+            && matches!(
+                self.tokens[open].ast.paren,
+                ParenKind::ArgumentList | ParenKind::AttributeArguments
+            )
+            && !lambda_only
+            && self.next_code(open).is_some_and(|first| first < close)
+            && (has_separator || spec.after_lpar)
+            && (open + 1..=close).any(|j| {
+                self.tokens[j].gap.newlines > 0 || self.tokens[j].text(self.src).contains('\n')
             });
-        let multiline_lambda = spec.style == WrapStyle::ChopIfLong
-            && self.tokens[open].ast.paren == ParenKind::ArgumentList
-            && has_separator
-            && (open + 1..close).any(|j| {
-                self.tokens[j].ast.brace_owner == BraceOwner::Lambda
-                    && self.layout.enclosing_open[j] == open
-                    && !self.layout.brace_inline[j]
-            });
+        // The header of a `for` statement is broken at every semicolon or at none.
+        let broken_header = self.tokens[open].ast.paren == ParenKind::For
+            && (open + 1..close).any(|j| self.tokens[j].gap.newlines > 0);
         let chop = match spec.style {
             WrapStyle::WrapIfLong => false,
             WrapStyle::ChopAlways if spec.keeps_simple_inline => multiline || too_long,
             WrapStyle::ChopAlways => true,
-            WrapStyle::ChopIfLong => {
-                multiline || too_long || nested_multiline_call || multiline_lambda
-            }
+            WrapStyle::ChopIfLong => multiline || too_long || multiline_argument || broken_header,
         };
         self.group_chop[open] = Some(chop);
         if let Some(max) = spec.max_on_line {
@@ -3101,7 +4064,7 @@ impl<'a> Emitter<'a> {
             return None;
         }
         let close = self.layout.match_close[prev];
-        if close == usize::MAX || self.layout.inside_inline[i] {
+        if close == usize::MAX || self.layout.inside_inline[i] || self.holds_single_lambda(prev) {
             return Some(false);
         }
         let limit = self.wrap_limit()?;
@@ -3584,8 +4547,8 @@ impl<'a> Emitter<'a> {
         let near_brace = matches!(pt, "{" | "}") || ct == "}";
         // Region padding: `around_region` is a minimum, `inside_region` is exact.
         let after_region_start =
-            prev.kind == TokenKind::Directive && (pt == "#region" || pt.starts_with("#region "));
-        if ct.starts_with("#endregion") || after_region_start {
+            prev.kind == TokenKind::Directive && directive_name(pt) == "region";
+        if directive_name(ct) == "endregion" || after_region_start {
             let inside = blank_lines.inside_region as u32;
             if near_brace {
                 // A block brace next to a region has no padding of its own.
@@ -3593,7 +4556,9 @@ impl<'a> Emitter<'a> {
             }
             return (inside, inside);
         }
-        if ct.starts_with("#region") || (prev.kind == TokenKind::Directive && pt == "#endregion") {
+        if directive_name(ct) == "region"
+            || (prev.kind == TokenKind::Directive && directive_name(pt) == "endregion")
+        {
             let around = blank_lines.around_region as u32;
             if near_brace {
                 return (0, max);
@@ -3714,7 +4679,15 @@ impl<'a> Emitter<'a> {
     /// switch section carries a `blank_lines_*` option that forces blank lines around it.
     fn blank_min_blanks(&self, i: usize) -> u32 {
         let token = &self.tokens[i];
-        let prev = &self.tokens[i - 1];
+        // A comment behind a statement or member belongs to its line.
+        let trailing = i >= 2
+            && !token.kind.is_comment()
+            && self.tokens[i - 1].kind.is_comment()
+            && self.tokens[i - 1].gap.newlines == 0
+            && !self.tokens[i - 2].is_trivia()
+            && !matches!(self.tokens[i - 2].text(self.src), "{" | "," | "(");
+        let last = if trailing { i - 2 } else { i - 1 };
+        let prev = &self.tokens[last];
         let ct = token.text(self.src);
         let blank_lines = &self.options.blank_lines;
         let mut min = 0u32;
@@ -3729,6 +4702,7 @@ impl<'a> Emitter<'a> {
             // A member whose attributes move onto their own line is multi-line even when
             // the source kept it on one line.
             let multiline = self.member_multiline(i)
+                || self.comment_attached_below(i)
                 || token.ast.decl_start == DeclKind::Type
                 || (ct == "["
                     && token.ast.member_attribute
@@ -3739,8 +4713,12 @@ impl<'a> Emitter<'a> {
         if token.kind.is_comment() && prev.kind != TokenKind::Directive {
             if let Some(next) = self.next_code(i) {
                 let decl = &self.tokens[next];
-                if decl.ast.member_start
-                    && decl.ast.decl_start != DeclKind::None
+                // A blank line below the comment detaches it from the declaration.
+                let detached = self.tokens[i + 1..=next]
+                    .iter()
+                    .any(|token| token.gap.newlines > 1);
+                if decl.ast.decl_start != DeclKind::None
+                    && !detached
                     && self.declaration_comment_start(next) == Some(i)
                 {
                     min = min.max(self.around_decl_min(decl.ast.decl_start, true));
@@ -3748,7 +4726,9 @@ impl<'a> Emitter<'a> {
             }
         }
         if prev.ast.decl_end != DeclKind::None && token.kind != TokenKind::Directive {
-            min = min.max(self.around_decl_min(prev.ast.decl_end, self.decl_end_multiline(i - 1)));
+            let multiline = self.decl_end_multiline(last)
+                || trailing && self.trailing_comment_spans_lines(last);
+            min = min.max(self.around_decl_min(prev.ast.decl_end, multiline));
         }
 
         // Statements that own a block, span several lines, or transfer control.
@@ -3760,6 +4740,8 @@ impl<'a> Emitter<'a> {
             min = min.max(self.statement_before_blanks(i));
         }
         if token.kind.is_comment()
+            && prev.kind != TokenKind::Directive
+            && prev.ast.colon != ColonKind::SwitchLabel
             && let Some(next) = self.next_code(i)
             && self.statement_comment_start(next) == Some(i)
         {
@@ -3836,7 +4818,14 @@ impl<'a> Emitter<'a> {
     fn statement_before_blanks(&self, i: usize) -> u32 {
         let token = &self.tokens[i];
         let kind = token.ast.stmt_start;
-        if matches!(kind, StmtKind::None | StmtKind::Block) {
+        if matches!(kind, StmtKind::None | StmtKind::Block)
+            || token.ast.stmt_parent != StmtKind::None
+        {
+            return 0;
+        }
+        // Nothing is inserted between a `case` label or a directive and the statement.
+        let prev = &self.tokens[i - 1];
+        if prev.kind == TokenKind::Directive || prev.ast.colon == ColonKind::SwitchLabel {
             return 0;
         }
         let blank_lines = &self.options.blank_lines;
@@ -3847,10 +4836,7 @@ impl<'a> Emitter<'a> {
         if token.ast.stmt_start_multiline || token.ast.stmt_start_has_block {
             min = min.max(blank_lines.before_multiline_statements as u32);
         }
-        if token.ast.stmt_parent == StmtKind::None
-            && token.ast.stmt_start_control != 0
-            && self.separate_before(i)
-        {
+        if token.ast.stmt_start_control != 0 && self.separate_before(i) {
             min = min.max(blank_lines.before_control_transfer_statements as u32);
         }
         min
@@ -3928,10 +4914,52 @@ impl<'a> Emitter<'a> {
     /// Whether the declaration ending at token `j` spans several lines after formatting.
     fn decl_end_multiline(&self, j: usize) -> bool {
         let token = &self.tokens[j];
-        if token.text(self.src) == "}" {
-            return !self.layout.inline_close(j);
+        let start = self
+            .tokens
+            .partition_point(|other| other.start < token.ast.decl_end_start);
+        // A documented member is separated from the next one even when it is one line long.
+        let documented = start > 0 && self.tokens[start - 1].text(self.src).starts_with("///");
+        if documented || self.declaration_spans_lines(start) {
+            return true;
         }
-        token.ast.decl_end_multiline
+        token.text(self.src) == "}" && !self.layout.inline_close(j)
+    }
+
+    /// Whether a comment on the line of the member that ends at `end` spans several lines.
+    fn trailing_comment_spans_lines(&self, end: usize) -> bool {
+        self.tokens.get(end + 1).is_some_and(|token| {
+            token.kind == TokenKind::BlockComment
+                && token.gap.newlines == 0
+                && token.text(self.src).contains('\n')
+        })
+    }
+
+    /// Whether comment lines follow the member starting at `i` with no blank line around
+    /// them. `ReSharper` counts such a member as multi-line. Documentation comments belong
+    /// to the next member only.
+    fn comment_attached_below(&self, i: usize) -> bool {
+        let start = self.tokens[i].start;
+        let Some(end) = (i..self.tokens.len()).find(|&j| {
+            let ast = &self.tokens[j].ast;
+            ast.decl_end != DeclKind::None && ast.decl_end_start == start
+        }) else {
+            return false;
+        };
+        if self.trailing_comment_spans_lines(end) {
+            return true;
+        }
+        let mut below = self.tokens[end + 1..]
+            .iter()
+            .skip_while(|token| token.kind.is_comment() && token.gap.newlines == 0);
+        let attached = below.next().is_some_and(|token| {
+            token.kind.is_comment()
+                && token.gap.newlines == 1
+                && !is_doc_comment(token.text(self.src))
+        });
+        attached
+            && below
+                .find(|token| !token.kind.is_comment() || token.gap.newlines > 1)
+                .is_some_and(|token| token.gap.newlines <= 1)
     }
 
     /// The first token of the comment run that leads the declaration starting at `i`, when
@@ -4002,7 +5030,7 @@ impl<'a> Emitter<'a> {
 
         if self.options.wrap.before_binary_opsign
             && gap > 0
-            && prev.ast.binary_chain.is_some()
+            && self.layout.expressions.binary_operator[i - 1]
             && prev.gap.newlines > 0
             && !token.is_trivia()
             && token.kind != TokenKind::Directive
@@ -4014,6 +5042,36 @@ impl<'a> Emitter<'a> {
         if self.layout.collapsed[i] {
             return 0;
         }
+        // The head of a lone lambda argument stays next to the `(`.
+        if pt == "("
+            && gap > 0
+            && !token.is_trivia()
+            && self
+                .group_spec(i - 1)
+                .is_some_and(|spec| spec.after_lpar && spec.style == WrapStyle::ChopIfLong)
+            && self.holds_single_lambda(i - 1)
+        {
+            return 0;
+        }
+        // A collection expression that spans lines is laid out like a block.
+        if !in_inline && !token.is_trivia() && !prev.is_trivia() {
+            let collection = |open: usize| {
+                self.tokens[open].ast.bracket == BracketKind::CollectionExpression
+                    && self.collection_multiline(open)
+            };
+            if ct == "[" && !matches!(pt, "(" | "[" | "{" | "," | ".." | "?[") && collection(i) {
+                return 1;
+            }
+            if pt == "[" && ct != "]" && collection(i - 1) {
+                return 1;
+            }
+            if ct == "]" {
+                let open = self.layout.match_close[i];
+                if open != usize::MAX && open + 1 != i && collection(open) {
+                    return 1;
+                }
+            }
+        }
         // A parenthesis whose arrangement is not kept hugs its neighbours: no break right
         // after the `(` and none right before the `)`.
         if self.layout.paren_tight[i] {
@@ -4022,13 +5080,13 @@ impl<'a> Emitter<'a> {
 
         // Region directives: `around_region` is the blank line before `#region`,
         // `inside_region` the padding just after `#region` and before `#endregion`.
-        if ct.starts_with("#region") && pt != "{" {
+        if directive_name(ct) == "region" && pt != "{" {
             return (self.options.blank_lines.around_region as u32 + 1).min(cap);
         }
-        if ct.starts_with("#endregion") {
+        if directive_name(ct) == "endregion" {
             return (self.options.blank_lines.inside_region as u32 + 1).min(cap);
         }
-        if prev.kind == TokenKind::Directive && (pt == "#region" || pt.starts_with("#region ")) {
+        if prev.kind == TokenKind::Directive && directive_name(pt) == "region" {
             return (self.options.blank_lines.inside_region as u32 + 1).min(cap);
         }
 
@@ -4044,6 +5102,24 @@ impl<'a> Emitter<'a> {
         }
         if token.kind == TokenKind::LineComment && gap > 0 {
             return gap.min(cap);
+        }
+
+        // A chopped conditional breaks on one side of its operators and never on the other.
+        let expressions = &self.layout.expressions;
+        let break_token = if self.options.wrap.before_ternary_opsigns {
+            i
+        } else {
+            i - 1
+        };
+        if expressions.chopped_ternary[break_token] && !in_inline && !token.is_trivia() {
+            return 1;
+        }
+        if expressions.misplaced_break[i] {
+            return 0;
+        }
+        // A comma stays with the element it ends.
+        if ct == "," && gap > 0 && !prev.is_trivia() && !self.options.wrap.before_comma {
+            return 0;
         }
 
         // Trailing line comments stay on the line they were written on, unless they follow
@@ -4075,6 +5151,35 @@ impl<'a> Emitter<'a> {
             return gap.max(1).min(cap);
         }
 
+        // A long attribute list moves the parameter it belongs to below it.
+        if pt == "]"
+            && prev.ast.bracket == BracketKind::Attribute
+            && ct != "["
+            && self.parameter_attribute(i - 1)
+            && self.attribute_list_long(self.attribute_run_start(i - 1))
+        {
+            return 1;
+        }
+
+        // The parameters of a lambda written over several lines sit between its parentheses.
+        if gap == 0 && !token.is_trivia() {
+            let open = if pt == "(" {
+                i - 1
+            } else {
+                self.layout.match_close[i]
+            };
+            if (pt == "(" && ct != ")" && self.options.wrap.after_declaration_lpar
+                || ct == ")" && pt != "(" && self.options.wrap.before_declaration_rpar)
+                && open != usize::MAX
+                && self.tokens[open].ast.lambda_parameter_list
+                && self.layout.match_close[open] != usize::MAX
+                && (open + 1..=self.layout.match_close[open])
+                    .any(|j| self.tokens[j].gap.newlines > 0)
+            {
+                return 1;
+            }
+        }
+
         // Attribute sections follow ReSharper's per-member placement: fields, properties,
         // events and indexers keep them on the declaration line, while types, methods,
         // local functions and the rest put them on their own line. An XML doc comment
@@ -4087,8 +5192,17 @@ impl<'a> Emitter<'a> {
                 // Consecutive attribute sections stay together while they belong on the
                 // declaration line; a run that owns its line gets one section per line
                 // unless `keep_existing_attribute_arrangement` preserves the layout.
-                if placement == AttributePlacement::OwnLine && !keep_arrangement {
-                    return 1;
+                if !keep_arrangement {
+                    // The sections of a field share a line even when the field moves down.
+                    let field = token.ast.attribute == AttributePlacement::SameLine;
+                    if field && placement != AttributePlacement::SameLineIfSingleLine {
+                        return 0;
+                    }
+                    match placement {
+                        AttributePlacement::OwnLine => return 1,
+                        AttributePlacement::SameLine => return 0,
+                        _ => {}
+                    }
                 }
             } else {
                 match placement {
@@ -4101,6 +5215,19 @@ impl<'a> Emitter<'a> {
                     | AttributePlacement::None => {}
                 }
             }
+        }
+        // `keep_existing_embedded_arrangement = false` also puts every statement of a switch
+        // section on a line of its own.
+        if !self.options.keep.embedded_arrangement
+            && !in_inline
+            && token.ast.switch_section
+            && token.ast.stmt_start != StmtKind::None
+            && token.ast.stmt_parent == StmtKind::None
+            && !token.is_trivia()
+            && !matches!(ct, "{" | "}")
+            && (pt == ";" || (pt == ":" && prev.ast.colon == ColonKind::SwitchLabel))
+        {
+            return gap.max(1).min(cap);
         }
         // Switch sections written on one line stay on one line (stacked labels still break).
         if prev.ast.switch_section
@@ -4173,6 +5300,15 @@ impl<'a> Emitter<'a> {
                 if token.ast.brace == BraceKind::Pattern {
                     return gap.min(cap);
                 }
+                if token.ast.brace == BraceKind::Initializer && !in_inline {
+                    if pt == "{" {
+                        return gap.max(1).min(cap);
+                    }
+                    if self.layout.moved_brace[i] {
+                        return 1;
+                    }
+                    return gap.min(1);
+                }
                 return 0;
             }
             if prev.kind == TokenKind::LineComment {
@@ -4202,9 +5338,6 @@ impl<'a> Emitter<'a> {
 
         if pt == "{" {
             if in_inline {
-                return 0;
-            }
-            if token.kind == TokenKind::BlockComment && gap == 0 {
                 return 0;
             }
             return gap.max(1).min(cap);
@@ -4301,7 +5434,7 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        if pt == "#region" || pt.starts_with("#region ") {
+        if directive_name(pt) == "region" {
             return (self.options.blank_lines.inside_region as u32 + 1).min(cap);
         }
 
@@ -4402,6 +5535,21 @@ impl<'a> Emitter<'a> {
         head.contains('\n') || tail.contains('\n')
     }
 
+    /// Whether the attribute section closed by the `]` at `i` belongs to a parameter of a
+    /// declaration.
+    fn parameter_attribute(&self, i: usize) -> bool {
+        let start = self.attribute_run_start(i);
+        let open = self.layout.enclosing_open[start];
+        // Only a chopped list gives the parameter a line of its own.
+        open != usize::MAX
+            && self.tokens[start].gap.newlines > 0
+            && !self.tokens[open].ast.lambda_parameter_list
+            && matches!(
+                self.tokens[open].ast.paren,
+                ParenKind::ParameterList | ParenKind::PrimaryConstructorParameterList
+            )
+    }
+
     /// Whether token `i` (the `[` or `]` of an attribute section) sits in the parameter
     /// list of a record primary constructor.
     fn record_parameter_attribute(&self, i: usize) -> bool {
@@ -4496,10 +5644,73 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Whether the `;` at `i` ends a body-less accessor.
+    fn closes_accessor(&self, i: usize) -> bool {
+        let open = self.layout.enclosing_open[i];
+        open != usize::MAX && self.tokens[open].ast.brace == BraceKind::AccessorList
+    }
+
+    /// Whether the expression-bodied or semicolon-terminated declaration starting at `i`
+    /// spans several lines once its attributes are placed.
+    fn declaration_spans_lines(&self, i: usize) -> bool {
+        let mut depth = 0i32;
+        for j in i..self.tokens.len() {
+            let token = &self.tokens[j];
+            let text = token.text(self.src);
+            if j > i && !token.is_trivia() {
+                let after_attribute = self.tokens[j - 1].text(self.src) == "]"
+                    && self.tokens[j - 1].ast.member_attribute;
+                let breaks = if after_attribute {
+                    self.base_newlines_before(j) > 0
+                } else {
+                    token.gap.newlines > 0
+                };
+                if breaks {
+                    // Braces decide for themselves whether they open a line.
+                    return text != "{" && text != "}";
+                }
+            }
+            match text {
+                "(" | "[" | "?[" => depth += 1,
+                ")" | "]" => depth -= 1,
+                ";" if depth <= 0
+                    && token.ast.semicolon != SemicolonKind::None
+                    && !self.closes_accessor(j) =>
+                {
+                    return false;
+                }
+                "}" if depth <= 0
+                    && token.ast.brace == BraceKind::AccessorList
+                    && self
+                        .next_code(j)
+                        .is_none_or(|next| self.tokens[next].text(self.src) != "=") =>
+                {
+                    return false;
+                }
+                "," if token.ast.comma == CommaKind::EnumBody => return false,
+                "}" if token.ast.brace == BraceKind::EnumBody => return false,
+                // An inline accessor list may be followed by an initializer.
+                "{" if token.ast.brace == BraceKind::AccessorList
+                    && self.layout.brace_inline[j] => {}
+                "{" if token.ast.brace == BraceKind::AccessorList
+                    || token.ast.brace == BraceKind::Block
+                    || token.ast.brace == BraceKind::TypeBody =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Whether the member (or local function) starting at `i` will span multiple lines.
     fn member_multiline(&self, i: usize) -> bool {
         let n = self.tokens.len();
         let mut j = i;
+        if self.declaration_spans_lines(i) {
+            return true;
+        }
         while j < n {
             match self.tokens[j].text(self.src) {
                 "{" => {
@@ -4751,10 +5962,20 @@ fn space_between(
             return rsharp_space(options, "before_trailing_comment", true);
         }
         if prev.kind == TokenKind::BlockComment && cur.gap.newlines == 0 {
+            if matches!(ct, ")" | "]" | "," | ";" | ".") {
+                return false;
+            }
+            if matches!(ct, "}" | "is" | "as" | "=>")
+                || cur.ast.operator == OperatorKind::Ternary
+                || cur.ast.colon == ColonKind::Ternary
+                || is_binary_op(src, tokens, i)
+            {
+                return true;
+            }
             let before = if i >= 2 { tokens[i - 2].text(src) } else { "" };
             // A comment at statement position is separated from the statement; elsewhere
             // the author's spacing is kept (`for ( /**/; …)`).
-            if matches!(before, "{" | ";" | "}" | "=>" | ":") {
+            if ct == "{" || matches!(before, ";" | "}" | ":") {
                 return true;
             }
             return cur.gap.spaces > 0 || cur.gap.tabs > 0;
@@ -4798,16 +6019,26 @@ fn space_between(
     // preference (`within_slice_pattern`).
     if pt == ".." {
         // A slice with no right operand (`[1, ..]`) never takes a space before the closer.
-        if matches!(ct, "]" | ")" | "}") {
+        if matches!(ct, "]" | ")" | "}" | ",") {
             return false;
         }
         let open = layout.enclosing_open[i - 1];
         if open != usize::MAX && tokens[open].ast.bracket == BracketKind::ListPattern {
             return rsharp_space(options, "within_slice_pattern", true);
         }
+        if open != usize::MAX
+            && tokens[open].ast.bracket == BracketKind::CollectionExpression
+            && matches!(tokens[i - 2].text(src), "[" | ",")
+        {
+            // `[.. items]`: a spread element.
+            return true;
+        }
         return cur.gap.spaces > 0 || cur.gap.tabs > 0;
     }
     if ct == ".." {
+        if pt == "[" {
+            return within_bracket_space(options, prev.ast.bracket, false);
+        }
         return cur.gap.spaces > 0 || cur.gap.tabs > 0;
     }
 
@@ -4818,6 +6049,9 @@ fn space_between(
         if pt == "=>" {
             // `x => { … }`: the brace inherits the lambda arrow's spacing.
             return binary_operator_space(options, pt).unwrap_or(true);
+        }
+        if pt == "[" {
+            return within_bracket_space(options, prev.ast.bracket, false);
         }
         return true;
     }
@@ -4874,9 +6108,13 @@ fn space_between(
         if ct == ";" {
             return rsharp_space(options, "before_semicolon", false);
         }
+        if ct == "(" && cur.ast.lambda_parameter_list {
+            // `async Task<int> (x) => …`: a lambda with an explicit return type.
+            return true;
+        }
         return !matches!(
             ct,
-            "(" | ")" | "]" | "[" | "," | "." | "?." | "?" | "!" | "->"
+            "(" | ")" | "]" | "[" | "," | "." | "?." | "?[" | "?" | "!" | "->"
         );
     }
 
@@ -5074,6 +6312,13 @@ fn space_between(
     }
 
     if ct == "?" {
+        // `a?` with the member access on the next line.
+        if tokens
+            .get(i + 1)
+            .is_some_and(|next| next.text(src) == "." && next.gap.newlines > 0)
+        {
+            return false;
+        }
         return match cur.ast.operator {
             OperatorKind::Ternary => rsharp_space(
                 options,
@@ -5089,6 +6334,9 @@ fn space_between(
     if pt == "?" {
         // `x as Key? ?? fallback` keeps the coalescing operator separated.
         if cur.text(src) == "??" {
+            return true;
+        }
+        if prev.ast.operator != OperatorKind::Ternary && is_binary_op(src, tokens, i) {
             return true;
         }
         return match prev.ast.operator {
@@ -5165,6 +6413,9 @@ fn paren_space(
     let pt = prev.text(src);
     let binary_before = is_binary_op(src, tokens, i - 1);
 
+    if pt == "when" && i >= 2 && matches!(tokens[i - 2].text(src), ")" | "catch") {
+        return true;
+    }
     if pt == "delegate" {
         // Anonymous method: `delegate(int x)`, never `delegate (int x)`.
         return false;
@@ -5561,7 +6812,7 @@ fn is_value_like(source: &str, tokens: &[Token], i: usize) -> bool {
     if token.kind == TokenKind::Keyword {
         return matches!(
             token.text(source),
-            "this" | "base" | "true" | "false" | "null" | "default" | "value"
+            "this" | "base" | "true" | "false" | "null" | "default" | "value" | "field" | "partial"
         );
     }
     matches!(token.text(source), ")" | "]" | "}" | ">")
@@ -5659,6 +6910,37 @@ fn finish_output(mut out: String, source: &str, has_bom: bool, options: &FormatO
     out
 }
 
+/// Spaces/tabs representing a visual column, honouring the configured indent unit.
+pub(crate) fn indent_columns(options: &FormatOptions, columns: usize) -> String {
+    match options.indent_unit() {
+        IndentUnit::Spaces(_) => " ".repeat(columns),
+        IndentUnit::Tabs => {
+            let width = options.tab_width.max(1);
+            let tabs = columns / width;
+            let spaces = columns % width;
+            "\t".repeat(tabs) + &" ".repeat(spaces)
+        }
+    }
+}
+
+/// The width in columns of the leading whitespace of `line`, and what follows it.
+pub(crate) fn split_margin<'t>(line: &'t str, options: &FormatOptions) -> (i32, &'t str) {
+    let tab = i32::try_from(options.tab_width.max(1)).unwrap_or(4);
+    let mut columns = 0;
+    for (pos, ch) in line.char_indices() {
+        match ch {
+            ' ' => columns += 1,
+            '\t' => columns += tab - columns % tab,
+            _ => return (columns, &line[pos..]),
+        }
+    }
+    (columns, "")
+}
+
+fn is_doc_comment(text: &str) -> bool {
+    text.starts_with("///") && !text.starts_with("////")
+}
+
 fn detect_eol(source: &str) -> Option<&'static str> {
     let bytes = source.as_bytes();
     for (i, byte) in bytes.iter().enumerate() {
@@ -5752,7 +7034,7 @@ mod tests {
             "{output}"
         );
         assert!(output.contains("// hi\n"), "{output}");
-        assert!(output.contains("/* x */ int y = 1;"), "{output}");
+        assert!(output.contains("/* x */\n        int y = 1;"), "{output}");
     }
 
     #[test]

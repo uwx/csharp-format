@@ -14,10 +14,13 @@ with ReSharper’s “Reformat Code” profile on already-formatted code.
 
 Any change must preserve all of these:
 
-1. **Whitespace-only** — token text is never rewritten. Do not normalize
-   keywords, literal spelling, or comments.
-2. **Lossless** — re-tokenizing the output yields exactly the input token
-   stream. `csformat-core::verify_source` enforces this.
+1. **Whitespace-only** — do not normalize keywords, literal spelling, or comment
+   words. Inside a token, whitespace may change in three places only: around the
+   lines of a block comment, between the code tokens of an interpolation hole,
+   and in the margin of a raw string. Literal text, format specifiers
+   (`{x: N2}`) and `//` comments are copied exactly.
+2. **Lossless** — re-tokenizing the output yields the input token stream, up to
+   the whitespace listed above. `csformat-core::verify_source` enforces this.
 3. **Idempotent** — `format(format(x)) == format(x)`. `format_source` iterates
    to a fixed point and reverts to the input when no fixed point exists.
 4. **Safe** — `unsafe_code` is denied workspace-wide. Do not introduce it.
@@ -59,6 +62,8 @@ idempotent, no new parse/lex errors).
 | --- | --- |
 | `crates/csformat-core/src/lexer.rs` | Tokens plus the whitespace `Gap` before each token (comments/directives are trivia). |
 | `crates/csformat-core/src/syntax.rs` | tree-sitter parse + per-token `AstInfo` (brace/paren/colon/comma/operator roles, member boundaries, `AttributePlacement`). |
+| `crates/csformat-core/src/expr.rs` | Expression frames (binary trees, call chains, conditionals, patterns, tuples) recovered from tokens; decides which of them are chopped. |
+| `crates/csformat-core/src/interpolation.rs` | Code in interpolation holes: spaced before layout so line widths are final; holes that span lines are laid out when their string is emitted. |
 | `crates/csformat-core/src/config.rs` | `.editorconfig` / `.DotSettings` parsing, glob matching, option structs, key handlers. |
 | `crates/csformat-core/src/format.rs` | The emitter: `Layout`, `Frame`/`ParenFrame` stacks, `newlines_before`, `should_space`, `line_indent`, wrapping, fixed-point loop. |
 | `crates/csformat-core/src/verify.rs` | Lossless/idempotent helpers used by tests and the harness. |
@@ -74,7 +79,8 @@ idempotent, no new parse/lex errors).
 
 ## How the formatter works
 
-The pipeline is: **lex → tree-sitter annotate → resolve config → emit**.
+The pipeline is: **space interpolation holes → lex → tree-sitter annotate →
+resolve config → emit**.
 
 The emitter walks tokens in order. For each token it decides:
 
@@ -90,12 +96,14 @@ Indentation is column-based: `Frame.open_indent`, `Frame.content_indent`,
 `write_indent` converts columns to spaces/tabs. Keep it that way; mixing levels
 and columns silently breaks alignment.
 
-Existing continuation lines keep their **source column** (this is what makes an
-already-ReSharper-formatted corpus a no-op). Breaks that the formatter
-introduces itself use `continuation_indent_size` / `wrap.continuation_indent`.
+Continuation columns are always **computed**, never copied from the source.
+`expr.rs` recovers expression boundaries by operator precedence because
+tree-sitter misplaces them (`a is null && b` parses as `a is (null && b)`);
+`Emitter::effective_indent` turns the open expressions into the column a
+continuation grows from.
 
-`format_source` formats once and, if the output changed, iterates up to three
-more passes until the output is a fixed point. If it never converges it returns
+`format_source` formats once and, if the output changed, iterates up to
+`MAX_PASSES` more passes until the output is a fixed point. If it never converges it returns
 the original source with `changed = false`.
 
 ## Adding a formatting rule

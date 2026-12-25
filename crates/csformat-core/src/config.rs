@@ -598,7 +598,7 @@ impl Default for WrapOptions {
             before_comma: false,
             before_eq: false,
             before_binary_opsign: false,
-            before_ternary_opsigns: false,
+            before_ternary_opsigns: true,
             force_chop_compound_if: false,
             force_chop_compound_while: false,
             force_chop_compound_do: false,

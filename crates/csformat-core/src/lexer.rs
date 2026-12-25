@@ -16,6 +16,7 @@
 //! * every C# punctuation token, longest match first.
 
 use std::fmt;
+use std::ops::Range;
 
 /// Broad lexical category. Contextual keywords are classified as [`TokenKind::Keyword`]
 /// because spacing rules only care about the text.
@@ -134,6 +135,8 @@ impl fmt::Display for LexError {
 pub struct Lexed {
     pub tokens: Vec<Token>,
     pub errors: Vec<LexError>,
+    /// Content of every outermost interpolation hole, without its braces.
+    pub holes: Vec<Range<usize>>,
     /// True when the source started with a UTF-8 BOM.
     pub has_bom: bool,
 }
@@ -151,6 +154,9 @@ struct Lexer<'a> {
     line: u32,
     errors: Vec<LexError>,
     tokens: Vec<Token>,
+    holes: Vec<Range<usize>>,
+    /// Interpolation holes around the current position.
+    hole_depth: usize,
     has_bom: bool,
 }
 
@@ -307,6 +313,8 @@ impl<'a> Lexer<'a> {
             line: 1,
             errors: Vec::new(),
             tokens: Vec::with_capacity(src.len() / 4 + 16),
+            holes: Vec::new(),
+            hole_depth: 0,
             has_bom,
         }
     }
@@ -344,6 +352,7 @@ impl<'a> Lexer<'a> {
         Lexed {
             tokens: self.tokens,
             errors: self.errors,
+            holes: self.holes,
             has_bom: self.has_bom,
         }
     }
@@ -695,6 +704,13 @@ impl<'a> Lexer<'a> {
         n
     }
 
+    /// Whether the `$` and `@` at the current position introduce a string literal.
+    fn at_string_prefix(&self) -> bool {
+        self.src[self.pos..]
+            .trim_start_matches(['$', '@'])
+            .starts_with('"')
+    }
+
     /// Scan any string literal form. Handles nested literals in interpolation holes.
     fn scan_string_literal(&mut self) {
         let start = self.pos;
@@ -840,10 +856,25 @@ impl<'a> Lexer<'a> {
 
     /// Scan an interpolation hole. `self.pos` is just past the opening brace(s).
     fn scan_interpolation_hole(&mut self, string_start: usize, dollars: usize, raw: bool) {
+        let start = self.pos;
+        self.hole_depth += 1;
+        self.scan_hole_content(string_start, dollars, raw);
+        self.hole_depth -= 1;
+        if self.hole_depth == 0 {
+            // An unterminated hole swallows the closing braces; its string has an error.
+            let end = self.pos.saturating_sub(dollars).max(start);
+            if self.src.is_char_boundary(end) {
+                self.holes.push(start..end);
+            }
+        }
+    }
+
+    fn scan_hole_content(&mut self, string_start: usize, dollars: usize, raw: bool) {
         let mut depth = 1usize;
         while let Some(ch) = self.peek_char() {
             match ch {
                 '"' => self.scan_string_literal(),
+                '$' | '@' if self.at_string_prefix() => self.scan_string_literal(),
                 '\'' => self.scan_char(),
                 '/' if self.peek_byte(1) == Some(b'/') => self.scan_line_comment(),
                 '/' if self.peek_byte(1) == Some(b'*') => self.scan_block_comment(),

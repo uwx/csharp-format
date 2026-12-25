@@ -3,7 +3,9 @@
 //! Verification is intentionally independent of the layout code: it re-lexes the formatted
 //! output and checks the properties we care about:
 //!
-//! * **Lossless** — the sequence of token kinds and the token text is unchanged.
+//! * **Lossless** — the sequence of token kinds and the token text is unchanged, except for
+//!   whitespace around the lines of a block comment, between the tokens of an interpolation
+//!   hole and in the margin of a raw string.
 //! * **Idempotent** — formatting the output again produces the same output.
 //! * **No new lexical errors** — formatting cannot introduce unterminated literals etc.
 //! * **No new parse errors** — the tree-sitter error count does not grow.
@@ -11,8 +13,11 @@
 //!
 //! The report is cheap to build and is used both by unit tests and the corpus harness.
 
+use std::borrow::Cow;
+
 use crate::config::FormatOptions;
 use crate::format::format_source;
+use crate::interpolation::split_hole;
 use crate::lexer::lex;
 use crate::syntax::Syntax;
 
@@ -61,8 +66,25 @@ pub fn token_text_matches(input: &str, output: &str, is_last: bool) -> bool {
     if input == output {
         return true;
     }
+    if input.starts_with("/*") && output.starts_with("/*") {
+        // Unlike `str::lines`, `split` tells a trailing line break apart.
+        if input
+            .split('\n')
+            .map(str::trim)
+            .eq(output.split('\n').map(str::trim))
+        {
+            return true;
+        }
+    }
+    let canonical = (canonical_holes(input), canonical_holes(output));
+    if canonical.0 == canonical.1 {
+        return true;
+    }
     // Raw strings may be re-indented as a whole; compare the resulting value.
-    if let (Some(a), Some(b)) = (raw_string_value(input), raw_string_value(output)) {
+    if let (Some(a), Some(b)) = (
+        raw_string_value(&canonical.0),
+        raw_string_value(&canonical.1),
+    ) {
         if a == b {
             return true;
         }
@@ -70,6 +92,30 @@ pub fn token_text_matches(input: &str, output: &str, is_last: bool) -> bool {
     is_last
         && ((output.starts_with(input) && matches!(&output[input.len()..], "\n" | "\r\n"))
             || (input.starts_with(output) && matches!(&input[output.len()..], "\n" | "\r\n")))
+}
+
+/// An interpolated string with the tokens of its holes set apart by a separator instead of
+/// the written whitespace. Literal text and format specifiers are copied exactly.
+fn canonical_holes(text: &str) -> Cow<'_, str> {
+    if !text.starts_with(['$', '@']) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut copied = 0;
+    for hole in lex(text).holes {
+        out.push_str(&text[copied..hole.start]);
+        let content = &text[hole.clone()];
+        let tokens = lex(content).tokens;
+        let format = split_hole(content, &tokens).format;
+        for token in tokens.iter().filter(|token| token.end <= format.start) {
+            out.push_str(&canonical_holes(token.text(content)));
+            out.push('\u{1f}');
+        }
+        out.push_str(&content[format]);
+        copied = hole.end;
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
 }
 
 /// Value of a multi-line raw string, with the closing delimiter's indentation removed.
@@ -179,6 +225,23 @@ mod tests {
         assert!(report.lossless);
         assert!(report.idempotent);
         assert_eq!(report.parse_error_regression, false);
+    }
+
+    #[test]
+    fn only_code_whitespace_may_change_inside_tokens() {
+        let same = |a, b| token_text_matches(a, b, false);
+        assert!(same(r#"$"{a+b,5:N2}""#, r#"$"{a + b, 5:N2}""#));
+        assert!(same(r#"$"{F($"{a+b}")}""#, r#"$"{F($"{a + b}")}""#));
+        assert!(same("/* a \n  b */", "/* a\n b */"));
+
+        assert!(!same(r#"$"{a:N2}""#, r#"$"{a: N2}""#));
+        assert!(!same(r#"$"a {b}""#, r#"$"a  {b}""#));
+        assert!(!same(r#"$"{F($"a {b}")}""#, r#"$"{F($"a  {b}")}""#));
+        assert!(!same(r#"$"{F("a b")}""#, r#"$"{F("ab")}""#));
+        assert!(!same(r#"$"{a+ +b}""#, r#"$"{a++b}""#));
+        assert!(!same("/* a  b */", "/* a b */"));
+        assert!(!same("/* a\n\n b */", "/* a\n b */"));
+        assert!(!same("// a ", "// a"));
     }
 
     #[test]

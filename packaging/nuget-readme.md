@@ -5,8 +5,7 @@ parity**. It reads the same configuration as your IDE — `.editorconfig`
 (`csharp_*` and `resharper_*` keys) and ReSharper `*.DotSettings` — so a file
 that ReSharper already formatted is left byte for byte unchanged.
 
-Token text is never rewritten: the formatter only inserts, removes or moves
-whitespace. Output is lossless and idempotent, and the same input and
+The formatter only inserts, removes or moves whitespace. Output is lossless and idempotent, and the same input and
 configuration always produce the same bytes.
 
 ## Install
@@ -56,8 +55,10 @@ Inspect the result with `csharp-format config FILE` or
 
 ## Guarantees
 
-- Whitespace-only: keywords, literals and comments are copied verbatim.
-- Lossless: re-tokenizing the output yields the input token stream.
+- Whitespace-only: keywords, string values and comment words never change.
+- Lossless: the output has the same tokens as the input. Inside a token, only the
+  whitespace of block comment lines, interpolation holes and raw string margins
+  may differ.
 - Idempotent: formatting formatted output is a no-op.
 - Fast and native: see the benchmark in the repository.
 - Safe Rust: `unsafe_code` is denied workspace-wide.

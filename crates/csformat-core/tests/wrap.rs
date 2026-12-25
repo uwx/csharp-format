@@ -69,7 +69,8 @@ fn closing_parenthesis_on_own_line_chops_multiple_arguments() {
         Select(
             state,
             IsArchive(selected) || items.Any(item => item.Id == selected)
-                ? selected : \"\"
+                ? selected
+                : \"\"
         );
     }
 }
@@ -1111,4 +1112,246 @@ fn a_ternary_true_branch_chain_indents_under_the_question_mark() {
 }
 ";
     assert_eq!(format(source, &options), source);
+}
+
+/// Options of a project that chops long constructs and gives parentheses their own lines.
+fn chopping_options() -> FormatOptions {
+    let mut options = options();
+    options.wrap.max_length = Some(130);
+    options.wrap.arguments = WrapStyle::ChopIfLong;
+    options.wrap.parameters = WrapStyle::ChopIfLong;
+    options.wrap.chained_binary_expressions = WrapStyle::ChopIfLong;
+    options.wrap.before_binary_opsign = true;
+    options.wrap.after_invocation_lpar = true;
+    options.wrap.before_invocation_rpar = true;
+    options.wrap.after_declaration_lpar = true;
+    options.wrap.before_declaration_rpar = true;
+    options.wrap.before_arrow_with_expressions = true;
+    options.keep.embedded_arrangement = false;
+    options
+}
+
+#[test]
+fn lone_lambda_stays_next_to_the_parenthesis() {
+    let options = chopping_options();
+    let source = "class C
+{
+    void M()
+    {
+        Foo(
+            () => client.Load(1)
+        );
+        Assert.ThrowsExactly<InvalidDataException>(() => RadpackSerializer.Deserialize(bytes, maxCompressedBytes: 16, RadpackLimits.MaxDecompressedBytes));
+        await Assert.ThrowsExactlyAsync<FileNotFoundException>(() => RadpackSerializer.Deserialize(bytesssssssssssssssssssssssssssssss, MaxDecompressed));
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        Foo(() => client.Load(1)
+        );
+        Assert.ThrowsExactly<InvalidDataException>(() => RadpackSerializer.Deserialize(
+                bytes,
+                maxCompressedBytes: 16,
+                RadpackLimits.MaxDecompressedBytes
+            )
+        );
+        await Assert.ThrowsExactlyAsync<FileNotFoundException>(()
+            => RadpackSerializer.Deserialize(bytesssssssssssssssssssssssssssssss, MaxDecompressed)
+        );
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
+fn values_move_below_the_operator_when_they_fit_there() {
+    let options = chopping_options();
+    let source = "class C
+{
+    void M()
+    {
+        trivia = elastic ? SyntaxFactory.ElasticCarriageReturnLineFeeeeeeeeeeeed : SyntaxFactory.CarriageReturnLineFeeeeeeeeeeeed;
+        var aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa = bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ? ccccccccccccccccccccccccccccccccccccc : dddd;
+        var typeName = tree.GetCompilationUnitRoot().DescendantNodes().Where(n => n.IsKind(SyntaxKind.GenericNamexxxxxxxxxxxxxxxxxx)).Single();
+        Foo(e => { a(); b(); });
+        Foo(e => { if (x) y(); });
+        Foo(e => { a(); });
+        Foo(e => { var x = 1; });
+        var q = e => { a(); b(); };
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        trivia = elastic ? SyntaxFactory.ElasticCarriageReturnLineFeeeeeeeeeeeed : SyntaxFactory.CarriageReturnLineFeeeeeeeeeeeed;
+        var aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa =
+            bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ? ccccccccccccccccccccccccccccccccccccc : dddd;
+        var typeName = tree.GetCompilationUnitRoot().DescendantNodes()
+            .Where(n => n.IsKind(SyntaxKind.GenericNamexxxxxxxxxxxxxxxxxx)).Single();
+        Foo(e =>
+            {
+                a();
+                b();
+            }
+        );
+        Foo(e =>
+            {
+                if (x) y();
+            }
+        );
+        Foo(e => { a(); });
+        Foo(e =>
+            {
+                var x = 1;
+            }
+        );
+        var q = e =>
+        {
+            a();
+            b();
+        };
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
+fn chains_and_calls_are_indented_from_their_own_line() {
+    let options = chopping_options();
+    let source = "class C
+{
+    void M()
+    {
+        Foo(
+            (await X())
+                .GetProperty(\"error\").GetString(),
+            a.Single()
+            .GetProperty(\"error\").GetString(),
+            new X()
+            .GetProperty(\"error\").GetString(),
+            1
+        );
+        var x = (await X())
+        .GetProperty(\"error\").GetString();
+        foreach (var a in (b)
+            .Foo().Bar())
+            X();
+        var a4 = Foo(
+            1,
+            2
+        )
+        .Bar();
+        d = c
+        with { A = 1,
+            B = 2 };
+        x = new Foo
+        { A = 1 };
+        for (var i = 0; i < 1
+            && x; i++) { }
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        Foo(
+            (await X())
+            .GetProperty(\"error\").GetString(),
+            a.Single()
+                .GetProperty(\"error\").GetString(),
+            new X()
+                .GetProperty(\"error\").GetString(),
+            1
+        );
+        var x = (await X())
+            .GetProperty(\"error\").GetString();
+        foreach (var a in (b)
+                 .Foo().Bar())
+            X();
+        var a4 = Foo(
+                1,
+                2
+            )
+            .Bar();
+        d = c
+            with
+            {
+                A = 1,
+                B = 2
+            };
+        x = new Foo
+            { A = 1 };
+        for (var i = 0;
+             i < 1
+             && x;
+             i++)
+        {
+        }
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
+fn long_expression_body_moves_below_the_declaration() {
+    let options = chopping_options();
+    let source = "class C
+{
+    private static int Foooooooooooooooooooooooooooooooooooooooo(int aaaaaaaaaaaaa, int bbbbbbbbbbbbbbbbbbb) => Barrrrrrrrrrr(aaaaaaaaaaaaaaa, 2);
+}
+";
+    let expected = "class C
+{
+    private static int Foooooooooooooooooooooooooooooooooooooooo(int aaaaaaaaaaaaa, int bbbbbbbbbbbbbbbbbbb)
+        => Barrrrrrrrrrr(aaaaaaaaaaaaaaa, 2);
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
+}
+
+#[test]
+fn switch_statements_expand_without_kept_arrangement() {
+    let options = chopping_options();
+    let source = "class C
+{
+    void M()
+    {
+        switch (x)
+        {
+            case 0: A = 1; break;
+            case 1: return;
+        }
+    }
+}
+";
+    let expected = "class C
+{
+    void M()
+    {
+        switch (x)
+        {
+            case 0:
+                A = 1;
+                break;
+            case 1:
+                return;
+        }
+    }
+}
+";
+    assert_eq!(format(source, &options), expected);
+    assert_eq!(format(expected, &options), expected);
 }

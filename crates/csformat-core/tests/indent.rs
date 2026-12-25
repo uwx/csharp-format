@@ -317,7 +317,7 @@ fn accessor_with_multiline_invocation_stays_expanded() {
 #[test]
 fn ternary_in_multiline_argument_is_indented_from_condition() {
     let source = "class C\n{\n    void M()\n    {\n        Show(\n            text: () => condition\n            ? \"yes\" : \"no\"\n        );\n    }\n}\n";
-    let expected = "class C\n{\n    void M()\n    {\n        Show(\n            text: () => condition\n                ? \"yes\" : \"no\"\n        );\n    }\n}\n";
+    let expected = "class C\n{\n    void M()\n    {\n        Show(\n            text: () => condition\n                ? \"yes\"\n                : \"no\"\n        );\n    }\n}\n";
     check(source, &[], expected);
     check(expected, &[], expected);
 }
