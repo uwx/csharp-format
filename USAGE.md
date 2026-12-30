@@ -48,7 +48,7 @@ csharp-format --version
 Building the packages locally:
 
 ```sh
-python3 scripts/pack_dotnet_tool.py --version 0.1.0 --out dist/nupkg \
+python3 scripts/pack_dotnet_tool.py --version <version> --out dist/nupkg \
   --readme packaging/nuget-readme.md \
   --binary win-x64=target/release/csharp-format.exe
 ```
@@ -452,7 +452,8 @@ Windows and macOS, uploads them as artifacts, and creates/updates a GitHub
 Release:
 
 - push to `main` → updates the rolling `nightly` prerelease;
-- push of a `v*` tag → creates that release;
+- push of a `v*` tag → creates that release (the tag must match `version` in
+  `Cargo.toml`);
 - `workflow_dispatch` → same as a `main` push.
 
 Minimal formatting gate for another project:

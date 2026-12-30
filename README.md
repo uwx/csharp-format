@@ -281,6 +281,11 @@ and publishes those packages to nuget.org when trusted publishing is
 configured. Pushes to `main` produce a rolling nightly release and never
 publish to nuget.org.
 
+The tag must match `version` in `Cargo.toml`, which is what `--version` prints;
+the workflow fails before building otherwise. After a release, raise it to the
+next version so that nightly packages sort above the released one, and run
+`cargo build` to update `Cargo.lock`.
+
 Trusted publishing uses short-lived OIDC credentials, so no NuGet API key is
 stored in the repository:
 
