@@ -160,7 +160,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "csformat-cli"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "clap",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "csformat-core"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "quick-xml",
  "regex",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "csformat-verify"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "clap",
