@@ -1622,9 +1622,14 @@ fn parse_dotsettings(path: &Path) -> DotSettings {
 // Resolution
 // ---------------------------------------------------------------------------------------------
 
+/// Finds and caches configuration files.
+///
+/// Cached entries are never refreshed or evicted on their own; a long-lived host should call
+/// [`ConfigResolver::clear`] when configuration files may have changed, or between runs.
 pub struct ConfigResolver {
     editorconfigs: Mutex<HashMap<PathBuf, Arc<EditorConfigFile>>>,
     dotsettings: Mutex<HashMap<PathBuf, Arc<DotSettings>>>,
+    /// The `.DotSettings` files directly inside each visited directory.
     directory_scan: Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
 }
 
@@ -1642,6 +1647,19 @@ impl ConfigResolver {
             dotsettings: Mutex::new(HashMap::new()),
             directory_scan: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Drop everything cached, so later calls to [`Self::resolve`] read from disk again.
+    pub fn clear(&self) {
+        fn reset<T>(cache: &Mutex<HashMap<PathBuf, T>>) {
+            // Assigning a new map also releases the capacity, which `HashMap::clear` keeps.
+            *cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = HashMap::new();
+        }
+        reset(&self.editorconfigs);
+        reset(&self.dotsettings);
+        reset(&self.directory_scan);
     }
 
     /// Resolve configuration for `file`. The file need not exist for path matching, but
@@ -1716,14 +1734,7 @@ impl ConfigResolver {
         let start = absolute_parent(file);
         let mut dir = Some(start.as_path());
         while let Some(current) = dir {
-            let entries = self.scan_dir(current);
-            for path in entries.iter() {
-                if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.ends_with(".DotSettings") || n.ends_with(".DotSettings.user")
-                }) {
-                    result.push(path.clone());
-                }
-            }
+            result.extend(self.scan_dir(current).iter().cloned());
             dir = current.parent();
         }
         result.reverse();
@@ -1742,6 +1753,11 @@ impl ConfigResolver {
             .map(|entries| {
                 entries
                     .flatten()
+                    .filter(|e| {
+                        e.file_name().to_str().is_some_and(|n| {
+                            n.ends_with(".DotSettings") || n.ends_with(".DotSettings.user")
+                        })
+                    })
                     .map(|e| e.path())
                     .filter(|p| p.is_file())
                     .collect::<Vec<_>>()
@@ -3278,6 +3294,48 @@ fn apply_dotsettings_key(
 mod tests {
     use super::*;
 
+    /// A directory under the system temp directory, removed on drop.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("csformat-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn clear_makes_the_resolver_reread_configuration() {
+        let dir = TestDir::new("resolver-clear");
+        let editorconfig = dir.0.join(".editorconfig");
+        let file = dir.0.join("A.cs");
+        let settings = dir.0.join("A.sln.DotSettings");
+        std::fs::write(&editorconfig, "root = true\n[*.cs]\nindent_size = 2\n").unwrap();
+        std::fs::write(dir.0.join("notes.txt"), "").unwrap();
+
+        let resolver = ConfigResolver::new();
+        assert_eq!(resolver.resolve(&file).options.indent_size, 2);
+
+        std::fs::write(&editorconfig, "root = true\n[*.cs]\nindent_size = 3\n").unwrap();
+        std::fs::write(&settings, "<a/>").unwrap();
+        let cached = resolver.resolve(&file);
+        assert_eq!(cached.options.indent_size, 2);
+        assert!(!cached.sources.contains(&settings));
+
+        resolver.clear();
+        let fresh = resolver.resolve(&file);
+        assert_eq!(fresh.options.indent_size, 3);
+        assert!(fresh.sources.contains(&settings));
+        assert!(!fresh.sources.contains(&dir.0.join("notes.txt")));
+    }
+
     #[test]
     fn glob_matching() {
         assert!(glob_match("*.cs", "Foo.cs"));
@@ -3337,9 +3395,8 @@ mod tests {
 
     #[test]
     fn parses_dotsettings() {
-        let dir = std::env::temp_dir().join("csformat-dotsettings-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Test.DotSettings");
+        let dir = TestDir::new("dotsettings");
+        let path = dir.0.join("Test.DotSettings");
         std::fs::write(
             &path,
             r#"<wpf:ResourceDictionary xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:s="clr-namespace:System;assembly=mscorlib">

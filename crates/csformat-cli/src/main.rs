@@ -175,7 +175,13 @@ fn run_format(mut args: FormatArgs) -> Result<i32> {
     let resolver = Arc::new(ConfigResolver::new());
 
     let results = run_parallel(args.jobs, &files, |path| {
-        process_file(path, &resolver, &args.common)
+        process_file(path, &resolver, &args.common, |input, output| {
+            if args.diff {
+                unified_diff(path, input, &output)
+            } else {
+                output
+            }
+        })
     });
 
     let mut changed = 0usize;
@@ -185,7 +191,7 @@ fn run_format(mut args: FormatArgs) -> Result<i32> {
     for result in results {
         match result {
             Ok(Some(file)) => {
-                if file.changed {
+                if file.change.is_some() {
                     changed += 1;
                 }
                 collected.push(file);
@@ -204,15 +210,13 @@ fn run_format(mut args: FormatArgs) -> Result<i32> {
                 eprintln!("{}: {warning}", file.path.display());
             }
         }
-        if !file.changed {
+        let Some(text) = &file.change else {
             continue;
-        }
-        if args.stdout {
-            print!("{}", file.output);
-        } else if args.diff {
-            print!("{}", unified_diff(&file.path, &file.input, &file.output));
+        };
+        if args.stdout || args.diff {
+            print!("{text}");
         } else {
-            std::fs::write(&file.path, &file.output)
+            std::fs::write(&file.path, text)
                 .with_context(|| format!("failed to write {}", file.path.display()))?;
             if args.common.verbose {
                 eprintln!("formatted {}", file.path.display());
@@ -239,20 +243,20 @@ fn run_check(mut args: CheckArgs) -> Result<i32> {
     let resolver = Arc::new(ConfigResolver::new());
 
     let results = run_parallel(args.jobs, &files, |path| {
-        process_file(path, &resolver, &args.common)
+        process_file(path, &resolver, &args.common, |_, _| ())
     });
 
-    let mut changed = Vec::new();
+    let mut changed = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
     for result in results {
         match result {
             Ok(Some(file)) => {
-                if file.changed {
+                if file.change.is_some() {
                     if !args.quiet {
                         println!("{}", file.path.display());
                     }
-                    changed.push(file);
+                    changed += 1;
                 }
             }
             Ok(None) => skipped += 1,
@@ -265,12 +269,12 @@ fn run_check(mut args: CheckArgs) -> Result<i32> {
     if !args.quiet && skipped > 0 {
         eprintln!("skipped {skipped} non-UTF-8 file(s)");
     }
-    if !args.quiet && !changed.is_empty() {
-        eprintln!("{} file(s) would be reformatted", changed.len());
+    if !args.quiet && changed > 0 {
+        eprintln!("{changed} file(s) would be reformatted");
     }
     if failed > 0 {
         Ok(2)
-    } else if changed.is_empty() {
+    } else if changed == 0 {
         Ok(0)
     } else {
         Ok(1)
@@ -396,19 +400,21 @@ fn print_summary(resolved: &ResolvedConfig) {
     println!("applied: {}", resolved.applied.len());
 }
 
-struct FileResult {
+struct FileResult<T> {
     path: PathBuf,
-    input: String,
-    output: String,
-    changed: bool,
+    /// What the command keeps of a reformatted file; `None` when the file is unchanged.
+    change: Option<T>,
     warnings: Vec<String>,
 }
 
-fn process_file(
+/// Format one file. Results of all files are held until the run ends, so `keep` reduces the
+/// input and output of a changed file to what the command needs.
+fn process_file<T>(
     path: &Path,
     resolver: &ConfigResolver,
     common: &CommonArgs,
-) -> Result<Option<FileResult>> {
+    keep: impl FnOnce(&str, String) -> T,
+) -> Result<Option<FileResult<T>>> {
     let bytes =
         std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     let Ok(input) = String::from_utf8(bytes) else {
@@ -424,21 +430,17 @@ fn process_file(
         }
         return Ok(Some(FileResult {
             path: path.to_path_buf(),
-            output: String::new(),
-            input,
-            changed: false,
+            change: None,
             warnings: Vec::new(),
         }));
     }
 
     let resolved = resolve(resolver, path, common);
-    let result = format_source(&input, &resolved.options);
-    let changed = result.output != input;
+    let output = format_source(&input, &resolved.options).output;
+    let change = (output != input).then(|| keep(&input, output));
     Ok(Some(FileResult {
         path: path.to_path_buf(),
-        input,
-        output: result.output,
-        changed,
+        change,
         warnings: resolved.options.warnings,
     }))
 }
@@ -451,12 +453,12 @@ fn resolve(resolver: &ConfigResolver, path: &Path, common: &CommonArgs) -> Resol
     }
 }
 
-fn run_parallel<F>(jobs: usize, files: &[PathBuf], f: F) -> Vec<Result<Option<FileResult>>>
+fn run_parallel<T, F>(jobs: usize, files: &[PathBuf], f: F) -> Vec<T>
 where
-    F: Fn(&Path) -> Result<Option<FileResult>> + Sync,
+    T: Send,
+    F: Fn(&Path) -> T + Sync,
 {
-    let collect =
-        || -> Vec<Result<Option<FileResult>>> { files.par_iter().map(|path| f(path)).collect() };
+    let collect = || -> Vec<T> { files.par_iter().map(|path| f(path)).collect() };
     if jobs == 0 {
         return collect();
     }
